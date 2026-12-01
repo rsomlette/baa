@@ -47,6 +47,25 @@ def human(size):
         size /= 1024
 
 
+WARN_BELOW = 15
+CRITICAL_BELOW = 8
+LEVEL_DOTS = {'normal': '🟢', 'low': '🟡', 'critical': '🔴'}
+
+
+def level_for(percent_free):
+    """Classify a free-space percentage as 'normal', 'low' or 'critical'."""
+    if percent_free < CRITICAL_BELOW:
+        return 'critical'
+    if percent_free < WARN_BELOW:
+        return 'low'
+    return 'normal'
+
+
+def dot(percent_free):
+    """Coloured status dot for a free-space percentage (the tray can't colour text)."""
+    return LEVEL_DOTS[level_for(percent_free)]
+
+
 FRIENDLY_NAMES = {
     'Isolated Web Co': 'Firefox tab',
     'Web Content': 'Firefox tab',
@@ -148,24 +167,27 @@ def tray():
         try:
             total, available = memory_info()
             percent = available * 100 / total
-            level = 'critical' if percent < 8 else 'low' if percent < 15 else 'normal'
-            indicator.set_label(f'{percent:.0f}% free', '100% free')
+            level = level_for(percent)
+            indicator.set_label(f'{dot(percent)} {percent:.0f}% free', '🟢 100% free')
             indicator.set_title(f'Baa: {human(available)} available of {human(total)}')
             menu = Gtk.Menu()
-            add(menu, f'RAM available: {human(available)} / {human(total)} ({percent:.0f}%)')
+            add(menu, f'{dot(percent)} RAM available: {human(available)} / {human(total)} ({percent:.0f}%)')
             disk = os.statvfs(str(Path.home()))
-            add(menu, f'Home disk available: {human(disk.f_bavail * disk.f_frsize)}')
+            disk_percent = 100 * disk.f_bavail / disk.f_blocks if disk.f_blocks else 100
+            add(menu, f'{dot(disk_percent)} Home disk available: {human(disk.f_bavail * disk.f_frsize)} ({disk_percent:.0f}%)')
             menu.append(Gtk.SeparatorMenuItem())
             gpu = gpu_info()
             current_processes = processes()
             if gpu:
                 devices, gpu_processes = gpu
                 if devices[0][2]:
-                    indicator.set_label(f'RAM {percent:.0f}% | GPU {100 * devices[0][3] / devices[0][2]:.0f}% free', 'RAM 100% | GPU 100% free')
+                    first_gpu = 100 * devices[0][3] / devices[0][2]
+                    indicator.set_label(f'{dot(percent)} RAM {percent:.0f}% | {dot(first_gpu)} GPU {first_gpu:.0f}% free',
+                                        '🟢 RAM 100% | 🟢 GPU 100% free')
                 by_pid = {process[1]: process for process in current_processes}
                 for uuid, name, gpu_total, gpu_free, utilization in devices:
                     gpu_percent = 100 * gpu_free / gpu_total if gpu_total else 0
-                    add(menu, f'{name}: {human(gpu_free)} / {human(gpu_total)} VRAM free ({gpu_percent:.0f}%)')
+                    add(menu, f'{dot(gpu_percent)} {name}: {human(gpu_free)} / {human(gpu_total)} VRAM free ({gpu_percent:.0f}%)')
                     add(menu, f'GPU utilization: {utilization}%')
                     for _, pid, process_name, used in sorted((p for p in gpu_processes if p[0] == uuid), key=lambda p: p[3], reverse=True)[:10]:
                         process = by_pid.get(pid)
@@ -174,7 +196,7 @@ def tray():
                         if process:
                             item.set_sensitive(True)
                             item.connect('activate', stop_process, process, used)
-                    gpu_level = 'critical' if gpu_percent < 8 else 'low' if gpu_percent < 15 else 'normal'
+                    gpu_level = level_for(gpu_percent)
                     previous, last = state['gpu'].get(uuid, (None, 0))
                     now = time.monotonic()
                     if gpu_level != 'normal' and (gpu_level != previous or now - last > 900):

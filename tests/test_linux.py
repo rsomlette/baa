@@ -25,6 +25,17 @@ class LinuxTests(unittest.TestCase):
         self.assertEqual(entries, sorted(entries, reverse=True))
         self.assertNotIn(__import__('os').getpid(), [entry[1] for entry in entries])
 
+    def test_level_boundaries(self):
+        self.assertEqual(baa.level_for(100), 'normal')
+        self.assertEqual(baa.level_for(15), 'normal')
+        self.assertEqual(baa.level_for(14.9), 'low')
+        self.assertEqual(baa.level_for(8), 'low')
+        self.assertEqual(baa.level_for(7.9), 'critical')
+        self.assertEqual(baa.level_for(0), 'critical')
+
+    def test_dot_matches_level(self):
+        self.assertEqual([baa.dot(50), baa.dot(10), baa.dot(2)], ['🟢', '🟡', '🔴'])
+
     def test_culprits_names_biggest_and_limits_to_three(self):
         entries = [(40 * 1024 ** 3, 'Isolated Web Co'), (2 * 1024 ** 3, 'python'),
                    (1024 ** 3, 'claude'), (512 * 1024 ** 2, 'ignored')]
