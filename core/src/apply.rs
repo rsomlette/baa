@@ -22,6 +22,16 @@ pub fn apply(platform: &dyn Platform, fix: &Fix, own_pid: u32, grace: Duration) 
             Ok(())
         }
         Fix::Quit(app) => platform.quit_app(app),
+        Fix::Trash(paths) => {
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from).ok_or_else(|| io::Error::other("HOME is not set"))?;
+            for p in paths {
+                match crate::trash::trash(&home, std::path::Path::new(p)) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
         Fix::Run(path, args) => {
             let status = Command::new(path).args(args).status()?;
             if status.success() {

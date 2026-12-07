@@ -103,6 +103,8 @@ pub enum Fix {
     Quit(String),
     /// Run a command, e.g. `xcrun simctl shutdown all`.
     Run(String, Vec<String>),
+    /// Move these files or folders to the Trash.
+    Trash(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -129,4 +131,47 @@ pub struct Scan {
     /// Largest first.
     pub findings: Vec<Finding>,
     pub freeable_bytes: f64,
+}
+
+/// Something on disk that can be cleared. Only rebuildable dev junk and agent leftovers, never
+/// the user's own files.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Junk {
+    /// Stable between scans, e.g. `gradle`, or `leftover-1a2b3c4d` for a single item.
+    pub id: String,
+    pub icon: String,
+    pub title: String,
+    pub detail: String,
+    pub bytes: f64,
+    pub fix: Fix,
+    /// Why it cannot be cleared right now, e.g. "quit Xcode first".
+    pub blocked_by: Option<String>,
+    /// Cheap to rebuild, so a disk-full alert may offer it as a one-click clear.
+    pub pingable: bool,
+    /// Needs a look before it goes: never part of `clean all`, never offered by an alert.
+    pub review: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DiskScan {
+    /// Largest first.
+    pub junk: Vec<Junk>,
+    pub reclaimable_bytes: f64,
+}
+
+/// A big folder in the home directory, for when the junk list cannot explain a full disk.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Space {
+    pub path: String,
+    pub bytes: f64,
+}
+
+/// The AI's call on one big folder. `verdict` is `safe`, `app`, `yours` or `unsure`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Verdict {
+    pub path: String,
+    pub name: String,
+    pub bytes: f64,
+    pub verdict: String,
+    pub why: String,
 }

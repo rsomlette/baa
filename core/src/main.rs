@@ -1,7 +1,10 @@
 mod apply;
+mod ask;
+mod disk;
 mod engine;
 mod model;
 mod platform;
+mod trash;
 
 use model::{level_for, Finding, Kind, Process, Scan, Status};
 use platform::Platform;
@@ -85,8 +88,29 @@ fn watch(platform: &impl Platform, interval: Duration) -> std::io::Result<()> {
     }
 }
 
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+}
+
+fn disk_scanner<'a>(platform: &'a dyn Platform, home: &PathBuf) -> disk::Scanner<'a> {
+    disk::Scanner { platform, home: home.clone(), now: SystemTime::now(), opts: disk::Opts::default(), cleaned_models: disk::load_cleaned(home) }
+}
+
+fn print_disk(s: &model::DiskScan) {
+    if s.junk.is_empty() {
+        println!("disk: nothing worth clearing ✨");
+        return;
+    }
+    println!("disk · {} you can clear", engine::size(s.reclaimable_bytes));
+    for j in &s.junk {
+        let tag = if j.review { " [review]" } else { "" };
+        let blocked = j.blocked_by.as_deref().map(|b| format!(" ({b})")).unwrap_or_default();
+        println!("  {} {}  {}{tag}{blocked}\n     {}\n     → baa-core clean {}", j.icon, j.title, engine::size(j.bytes), j.detail, j.id);
+    }
+}
+
 fn usage() -> ExitCode {
-    eprintln!("usage: baa-core status [--json]\n       baa-core scan [--json]\n       baa-core watch [--interval SECONDS]\n       baa-core free <id|all>");
+    eprintln!("usage: baa-core status [--json]\n       baa-core scan [--json]\n       baa-core watch [--interval SECONDS]\n       baa-core free <id|all>\n       baa-core disk [--json]\n       baa-core space [--json]\n       baa-core clean <id|all>   (all skips review items)\n       baa-core ask [--json]     (opt-in: asks your claude/pi CLI which big folders are safe)");
     ExitCode::from(2)
 }
 
@@ -126,6 +150,53 @@ fn main() -> ExitCode {
                 Ok(())
             }),
         },
+        Some("disk") => {
+            let home = home_dir();
+            let s = disk_scanner(&platform, &home).scan();
+            if json { println!("{}", serde_json::to_string_pretty(&s).expect("serializable")); } else { print_disk(&s); }
+            Ok(())
+        }
+        Some("space") => {
+            let home = home_dir();
+            let s = disk_scanner(&platform, &home).space();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&s).expect("serializable"));
+            } else {
+                for d in s { println!("  {:>9}  {}", engine::size(d.bytes), d.path); }
+            }
+            Ok(())
+        }
+        Some("clean") => match args.get(1) {
+            None => return usage(),
+            Some(target) => {
+                let home = home_dir();
+                let scan = disk_scanner(&platform, &home).scan();
+                let chosen: Vec<&model::Junk> = scan.junk.iter().filter(|j| if target == "all" { !j.review && j.blocked_by.is_none() } else { &j.id == target }).collect();
+                if chosen.is_empty() {
+                    eprintln!("baa-core: nothing to clean for '{target}' (run `baa-core disk`)");
+                    return ExitCode::FAILURE;
+                }
+                let mut failed = false;
+                for j in chosen {
+                    match disk::clean(&platform, &home, j) {
+                        Ok(()) => println!("cleared {} ({})", j.title, engine::size(j.bytes)),
+                        Err(e) => { eprintln!("baa-core: {e}"); failed = true; }
+                    }
+                }
+                return if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS };
+            }
+        },
+        Some("ask") => {
+            let home = home_dir();
+            let space = disk_scanner(&platform, &home).space();
+            ask::ask(&home, &space, Duration::from_secs(150)).map_err(std::io::Error::other).map(|v| {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&v).expect("serializable"));
+                } else {
+                    for x in v { println!("  {:<8} {:>9}  {}  ({})\n           {}", x.verdict, engine::size(x.bytes), x.name, x.path, x.why); }
+                }
+            })
+        }
         Some("watch") => {
             let secs = args.iter().position(|a| a == "--interval").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<f64>().ok()).unwrap_or(10.0);
             watch(&platform, Duration::from_secs_f64(secs.max(1.0)))
