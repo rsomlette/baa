@@ -1,8 +1,9 @@
 """The Baa window: the Mac app's Memory and Disk tabs, drawn with GTK from the core's state.
 Nothing here decides anything. It shows what `baa-core watch` sends and forwards button presses."""
+import math
 import gi
 gi.require_version('Gtk', '3.0')
-from gi.repository import Gtk, GLib, Gdk  # noqa: E402
+from gi.repository import Gtk, GLib, Gdk, Pango  # noqa: E402
 
 COLORS = {'ok': '#2ecc71', 'falling': '#f39c12', 'tight': '#e6b800', 'critical': '#e74c3c'}
 
@@ -28,7 +29,12 @@ def label(markup, small=False, dim=False, bold=False, wrap=True, xalign=0.0):
     widget.set_markup(text)
     widget.set_xalign(xalign)
     widget.set_line_wrap(wrap)
-    widget.set_max_width_chars(44)
+    if wrap:
+        widget.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        widget.set_width_chars(1)
+        widget.set_max_width_chars(40)
+    else:
+        widget.set_ellipsize(Pango.EllipsizeMode.END)
     if dim:
         widget.get_style_context().add_class('dim-label')
     return widget
@@ -42,41 +48,175 @@ def section(title, trailing=None):
     return box
 
 
-class Spark(Gtk.DrawingArea):
-    """Free % over the last half hour, with the slide to red when there is one."""
+def wool_for(free):
+    """Same curve as the Mac app: bare under 10% free, full fleece at 70% and up."""
+    return min(1.0, max(0.0, (70 - free) / 60))
+
+
+def _ellipse(cr, x, y, w, h):
+    cr.save()
+    cr.translate(x + w / 2, y + h / 2)
+    cr.scale(w / 2, h / 2)
+    cr.new_sub_path()
+    cr.arc(0, 0, 1, 0, 2 * math.pi)
+    cr.restore()
+
+
+class Sheep(Gtk.DrawingArea):
+    """The gauge. More free RAM, more wool. Drawn from the same shapes as the Mac app's Sheep."""
 
     def __init__(self):
         super().__init__()
-        self.set_size_request(-1, 36)
-        self.values, self.color, self.warn = [], COLORS['ok'], 15
+        self.set_size_request(86, 68)
+        self.wool, self.target, self.burst_t, self.tick = 0.0, 0.0, 0.0, None
         self.connect('draw', self.draw)
 
-    def update(self, values, color, warn):
-        self.values, self.color, self.warn = values, color, warn
+    def set_wool(self, wool):
+        self.target = wool
+        self._run()
+
+    def burst(self):
+        self.burst_t = 0.001
+        self._run()
+
+    def _run(self):
+        if self.tick is None:
+            self.tick = GLib.timeout_add(16, self._step)
+
+    def _step(self):
+        self.wool += (self.target - self.wool) * 0.2
+        if abs(self.target - self.wool) < 0.004:
+            self.wool = self.target
+        if self.burst_t:
+            self.burst_t += 0.016 / 1.1
+            if self.burst_t >= 1:
+                self.burst_t = 0
+        self.queue_draw()
+        if self.wool == self.target and not self.burst_t:
+            self.tick = None
+            return False
+        return True
+
+    def draw(self, widget, cr):
+        width, height = self.get_allocated_width(), self.get_allocated_height()
+        fg = widget.get_style_context().get_color(Gtk.StateFlags.NORMAL)
+        dark = (fg.red + fg.green + fg.blue) / 3 > 0.5
+        ink = 0.5 if dark else 0.22
+        w = self.wool
+        k = min(width / 100, height / 80)
+        cr.translate((width - 100 * k) / 2, (height - 80 * k) / 2)
+        cr.scale(k, k)
+        cx, cy, rx, ry, pr = 58.0, 40.0, 18 + 11 * w, 12 + 6 * w, 6 + 4 * w
+        cr.set_source_rgb(ink, ink, ink)
+        for x in (cx - rx * 0.6, cx - rx * 0.25, cx + rx * 0.25, cx + rx * 0.6):
+            top, bottom, half = cy + ry - 4, 78, 2.6
+            cr.new_sub_path()
+            cr.arc(x, top + half, half, math.pi, 0)
+            cr.arc(x, bottom - half, half, 0, math.pi)
+            cr.close_path()
+            cr.fill()
+        # wool: a ring of puffs around an ellipse
+        _ellipse(cr, cx - rx, cy - ry, rx * 2, ry * 2)
+        for i in range(14):
+            t = i / 14 * 2 * math.pi
+            px, py = cx + math.cos(t) * rx, cy + math.sin(t) * ry
+            _ellipse(cr, px - pr, py - pr, pr * 2, pr * 2)
+        cr.set_source_rgb(1, 1, 1)
+        cr.fill_preserve()
+        cr.set_source_rgba(ink, ink, ink, 0.18)
+        cr.set_line_width(1.2)
+        cr.stroke()
+        _ellipse(cr, cx - rx + 1, cy - ry + 1, rx * 2 - 2, ry * 2 - 2)
+        cr.set_source_rgb(1, 1, 1)
+        cr.fill()
+        # head, sticking out the front of the wool
+        hx, hy = cx - rx - pr * 0.55, cy - 4
+        cr.set_source_rgb(ink, ink, ink)
+        _ellipse(cr, hx + 4, hy - 9, 11, 6)
+        cr.fill()
+        _ellipse(cr, hx - 9, hy - 11, 18, 22)
+        cr.fill()
+        cr.set_source_rgb(1, 1, 1)
+        _ellipse(cr, hx - 5.5, hy - 4, 4, 4)
+        cr.fill()
+        if self.burst_t:
+            p = self.burst_t
+            for i in range(9):
+                a = i / 9 * 2 * math.pi + 0.3
+                size_ = 9 + (i % 3) * 3
+                cr.set_source_rgba(1, 1, 1, 1 - p)
+                _ellipse(cr, cx + math.cos(a) * 54 * p - size_ / 2, cy + math.sin(a) * 40 * p - 18 * p * p - size_ / 2, size_, size_)
+                cr.fill_preserve()
+                cr.set_source_rgba(ink, ink, ink, 0.15 * (1 - p))
+                cr.set_line_width(1)
+                cr.stroke()
+        return False
+
+
+class Spark(Gtk.DrawingArea):
+    """RAM used over the last half hour, with a dotted line toward red when it is falling."""
+
+    def __init__(self):
+        super().__init__()
+        self.set_size_request(-1, 30)
+        self.values, self.color, self.minutes_to_red = [], COLORS['ok'], None
+        self.connect('draw', self.draw)
+
+    def update(self, values, color, minutes_to_red):
+        self.values, self.color, self.minutes_to_red = values, color, minutes_to_red
         self.queue_draw()
 
     def draw(self, _widget, cr):
         width, height = self.get_allocated_width(), self.get_allocated_height()
-        values = self.values[-180:]
-        if len(values) < 2:
+        used = [100 - v for v in self.values[-180:]]
+        if len(used) < 2:
             return False
         rgba = Gdk.RGBA()
         rgba.parse(self.color)
-        # warning line
-        y_warn = height - height * self.warn / 100
-        cr.set_source_rgba(0.5, 0.5, 0.5, 0.35)
-        cr.set_dash([3, 3])
-        cr.move_to(0, y_warn)
-        cr.line_to(width, y_warn)
+        lo = max(0, min(used) - 10)
+        span = max(len(used), 30)
+        ahead = min(60, self.minutes_to_red * 6) if self.minutes_to_red else 0
+
+        def x(i):
+            return width * i / (span + ahead)
+
+        def y(v):
+            return height - height * (v - lo) / (100 - lo)
+
+        cr.set_source_rgba(0.91, 0.3, 0.24, 0.35)
+        cr.set_line_width(1)
+        cr.set_dash([2, 3])
+        cr.move_to(0, y(85))
+        cr.line_to(width, y(85))
         cr.stroke()
         cr.set_dash([])
+        start = span - len(used)
+        for i, v in enumerate(used):
+            cr.line_to(x(start + i), y(v)) if i else cr.move_to(x(start + i), y(v))
         cr.set_source_rgba(rgba.red, rgba.green, rgba.blue, 1)
         cr.set_line_width(1.6)
-        for i, value in enumerate(values):
-            x = width * i / (len(values) - 1)
-            y = height - (height - 4) * max(0, min(100, value)) / 100 - 2
-            cr.line_to(x, y) if i else cr.move_to(x, y)
+        cr.set_line_cap(1)
+        cr.set_line_join(1)
+        path = cr.copy_path()
         cr.stroke()
+        cr.append_path(path)
+        cr.line_to(x(start + len(used) - 1), height)
+        cr.line_to(x(start), height)
+        cr.close_path()
+        cr.clip()
+        import cairo
+        gradient = cairo.LinearGradient(0, 0, 0, height)
+        gradient.add_color_stop_rgba(0, rgba.red, rgba.green, rgba.blue, 0.35)
+        gradient.add_color_stop_rgba(1, rgba.red, rgba.green, rgba.blue, 0.02)
+        cr.set_source(gradient)
+        cr.paint()
+        cr.reset_clip()
+        if ahead:
+            cr.set_source_rgb(0.91, 0.3, 0.24)
+            cr.set_dash([3, 3])
+            cr.move_to(x(span - 1), y(used[-1]))
+            cr.line_to(width, y(85))
+            cr.stroke()
         return False
 
 
@@ -87,14 +227,19 @@ class BaaWindow(Gtk.Window):
         self.state = None
         self.show_leftovers = False
         self.toast_id = None
-        self.set_default_size(400, 640)
+        self.set_default_size(392, 640)
+        self.set_size_request(392, -1)
+        self.set_resizable(True)
         self.set_border_width(0)
         self.connect('delete-event', lambda *_: self.hide() or True)
 
         css = Gtk.CssProvider()
         css.load_from_data(b'.card { background: alpha(@theme_fg_color, 0.06); border-radius: 10px; padding: 10px; }'
                            b'.big { font-size: 30px; font-weight: bold; }'
-                           b'.warn-bar progress { background: #e74c3c; }')
+                           b'.warn-bar progress { background: #e74c3c; }'
+                           b'progressbar trough, progressbar progress { min-height: 5px; border-radius: 3px; border: none; box-shadow: none; background-image: none; }'
+                           b'progressbar.ok progress { background: #2ecc71; } progressbar.falling progress { background: #f39c12; }'
+                           b'progressbar.tight progress { background: #e6b800; } progressbar.critical progress { background: #e74c3c; }')
         Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -119,6 +264,7 @@ class BaaWindow(Gtk.Window):
         outer.pack_start(self.stack, True, True, 0)
 
         self.spark = Spark()
+        self.sheep = Sheep()
         self.toast = label('', bold=True)
         outer.pack_start(self.toast, False, False, 0)
 
@@ -138,6 +284,10 @@ class BaaWindow(Gtk.Window):
         gear.set_tooltip_text('warning levels')
         gear.connect('toggled', lambda b: self.limits.set_visible(b.get_active()))
         footer.pack_end(gear, False, False, 0)
+        quit_button = Gtk.Button(label='Quit')
+        quit_button.set_relief(Gtk.ReliefStyle.NONE)
+        quit_button.connect('clicked', lambda _b: self.on_quit())
+        footer.pack_end(quit_button, False, False, 0)
         outer.pack_end(footer, False, False, 0)
         outer.pack_end(Gtk.Separator(), False, False, 0)
         outer.show_all()
@@ -190,6 +340,9 @@ class BaaWindow(Gtk.Window):
 
     # ---- updating -----------------------------------------------------------------------
 
+    def burst(self):
+        self.sheep.burst()
+
     def flash(self, text):
         self.toast.set_markup(f'<span foreground="#2ecc71">✓ {esc(text)}</span>')
         if self.toast_id:
@@ -204,7 +357,8 @@ class BaaWindow(Gtk.Window):
     def update(self, state):
         self.state = state
         health = state['health']
-        self.spark.update(state['spark'], COLORS[health['id']], state['settings']['warn'])
+        self.spark.update(state['spark'], COLORS[health['id']], state.get('minutes_to_red'))
+        self.sheep.set_wool(wool_for(state['free_pct']))
         s, score = state['settings'], state['score']
         self._syncing = True
         self.warn_spin.set_value(s['warn'])
@@ -221,8 +375,10 @@ class BaaWindow(Gtk.Window):
             self._fill(self.disk_box, self._disk)
 
     def _fill(self, box, builder):
+        if box is self.memory_box and self.sheep.get_parent():
+            self.sheep.get_parent().remove(self.sheep)
         for child in box.get_children():
-            if child is self.spark:
+            if child is self.spark or child is self.sheep:
                 box.remove(child)
             else:
                 child.destroy()
@@ -238,8 +394,10 @@ class BaaWindow(Gtk.Window):
     def _memory(self, box):
         st = self.state
         h = st['health']
-        top = Gtk.Box(spacing=12)
+        top = Gtk.Box(spacing=14)
+        top.pack_start(self.sheep, False, False, 0)
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        text.set_valign(Gtk.Align.CENTER)
         big = Gtk.Box(spacing=4)
         number = Gtk.Label()
         number.set_markup(f'<span size="26000" weight="bold">{st["free_pct"]}</span>')
@@ -285,6 +443,7 @@ class BaaWindow(Gtk.Window):
             name.set_size_request(130, -1)
             row.pack_start(name, False, False, 0)
             bar = Gtk.ProgressBar()
+            bar.get_style_context().add_class(h['id'])
             bar.set_fraction(app['bytes'] / top_bytes)
             bar.set_valign(Gtk.Align.CENTER)
             row.pack_start(bar, True, True, 0)

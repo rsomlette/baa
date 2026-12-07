@@ -177,6 +177,7 @@ def tray():
         elif kind == 'toast':
             window.flash(message['text'])
         elif kind == 'sheared':
+            window.burst()
             if state['last'] and not state['last']['settings']['muted']:
                 play_baa()
 
