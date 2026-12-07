@@ -1,0 +1,11 @@
+[package]
+name = "baa-core"
+version = "0.1.0"
+edition = "2021"
+description = "Shared logic for Baa on macOS and Linux: platform probes behind one trait, JSON output for the UIs."
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
