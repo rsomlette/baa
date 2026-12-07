@@ -112,8 +112,9 @@ pub(crate) fn parse_launchctl(text: &str) -> HashSet<u32> {
 /// Physical footprint, as Activity Monitor shows it. `None` for processes we cannot inspect.
 fn footprint(pid: u32) -> Option<u64> {
     let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
-    let mut ptr = &mut info as *mut libc::rusage_info_v4 as libc::rusage_info_t;
-    let ok = unsafe { libc::proc_pid_rusage(pid as libc::c_int, libc::RUSAGE_INFO_V4, &mut ptr) };
+    // The kernel writes the struct itself through this pointer (C: `(rusage_info_t *)&info`).
+    let buffer = &mut info as *mut libc::rusage_info_v4 as *mut libc::rusage_info_t;
+    let ok = unsafe { libc::proc_pid_rusage(pid as libc::c_int, libc::RUSAGE_INFO_V4, buffer) };
     (ok == 0).then_some(info.ri_phys_footprint)
 }
 
@@ -137,12 +138,6 @@ pub(crate) fn executable_path(pid: u32) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Base name of the process's executable, from the kernel.
-pub(crate) fn executable_name(pid: u32) -> Option<String> {
-    let path = executable_path(pid)?;
-    let name = path.rsplit('/').next()?;
-    (!name.is_empty()).then(|| name.to_string())
-}
 
 /// `time` looks like `[h:]mm:ss.cc` (CPU time).
 pub(crate) fn parse_clock(text: &str) -> f64 {
@@ -178,7 +173,14 @@ pub(crate) fn parse_ps(text: &str) -> Vec<Process> {
     text.lines()
         .filter_map(|line| {
             let ([pid, ppid, uid, rss_kb, etime, cpu_time, pcpu], command) = split_fields::<7>(line)?;
-            let argv0 = command.split_whitespace().next().unwrap_or("");
+            // `ps` prints `(name)` when it cannot read the arguments: a process still starting up,
+            // exiting, or a zombie. That is not a command line, and `name` there may be cut short.
+            let hidden = command.len() >= 2 && command.starts_with('(') && command.ends_with(')');
+            let (argv0, command) = if hidden {
+                (&command[1..command.len() - 1], "")
+            } else {
+                (command.split_whitespace().next().unwrap_or(""), command)
+            };
             Some(Process {
                 pid: pid.parse().ok()?,
                 ppid: ppid.parse().ok()?,
@@ -259,36 +261,91 @@ mod tests {
     }
 
     #[test]
-    fn executable_name_of_this_process_is_full_length() {
-        let exe = std::env::current_exe().unwrap();
-        let expected = exe.file_name().unwrap().to_str().unwrap();
-        assert!(expected.len() > 16, "test binary name should be longer than ps's comm column");
-        assert_eq!(executable_name(std::process::id()).as_deref(), Some(expected));
+    fn hidden_arguments_are_not_a_command_line() {
+        let p = parse_ps("  901   900   501   1024    00:01  0:00.00  0.0 (Baa Test Helper)\n  902     1   501      0    00:02  0:00.00  0.0 (sleep)\n");
+        assert_eq!((p[0].name.as_str(), p[0].command.as_str()), ("Baa Test Helper", ""));
+        assert_eq!((p[1].name.as_str(), p[1].command.as_str()), ("sleep", ""));
+        // A real command that merely contains parentheses is kept.
+        let q = parse_ps("  903     1   501   1024    00:01  0:00.00  0.0 /bin/sh -c (true)\n");
+        assert_eq!(q[0].command, "/bin/sh -c (true)");
+    }
+
+    /// A freshly spawned child is briefly still the test binary (before exec), and `ps` shows it
+    /// as `(name)`. Wait until the kernel reports the new executable.
+    fn wait_until_running(pid: u32, exe: &std::path::Path) {
+        let want = exe.canonicalize().unwrap();
+        for _ in 0..200 {
+            let path = executable_path(pid).map(|p| std::path::Path::new(&p).canonicalize().ok());
+            if path == Some(Some(want.clone())) {
+                // exec has happened; give `ps` a moment to see the new arguments too.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("child {pid} never started {}", exe.display());
     }
 
     #[test]
-    fn executable_name_of_missing_process_is_none() {
-        assert_eq!(executable_name(u32::MAX >> 1), None);
+    fn executable_path_of_this_process_is_full_length() {
+        let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let name = exe.file_name().unwrap().to_str().unwrap();
+        assert!(name.len() > 16, "test binary name should be longer than ps's comm column");
+        let path = executable_path(std::process::id()).unwrap();
+        assert_eq!(std::path::Path::new(&path).canonicalize().unwrap(), exe);
     }
 
-    /// Runs a copy of `sleep` whose path has spaces and is longer than 16 characters, then checks
-    /// that the live process list reports it correctly.
     #[test]
-    fn live_processes_report_names_with_spaces() {
-        let dir: PathBuf = std::env::temp_dir().join(format!("baa core test {}", std::process::id()));
+    fn executable_path_of_missing_process_is_none() {
+        assert_eq!(executable_path(u32::MAX >> 1), None);
+    }
+
+    /// Arguments that make a copy of this test binary run only `helper_sleeps`.
+    const HELPER_ARGS: [&str; 4] = ["--exact", "platform::macos::tests::helper_sleeps", "--ignored", "--quiet"];
+
+    /// Not a real test: the body of the helper process the live tests start.
+    #[test]
+    #[ignore]
+    fn helper_sleeps() {
+        if std::env::var_os("BAA_TEST_HELPER").is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
+    }
+
+    /// Starts a copy of this test binary, named `file_name`, as the helper. A copy of a system
+    /// binary such as /bin/sleep will not do: macOS may kill Apple binaries run from elsewhere.
+    fn spawn_helper(dir_name: &str, file_name: &str, arg0: Option<&str>) -> (std::process::Child, PathBuf, PathBuf) {
+        use std::os::unix::process::CommandExt;
+        let dir: PathBuf = std::env::temp_dir().join(format!("{dir_name} {}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("Baa Test Helper (Spaces)");
-        std::fs::copy("/bin/sleep", &exe).unwrap();
-        let mut child = Command::new(&exe).arg("30").spawn().unwrap();
+        let exe = dir.join(file_name);
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let mut cmd = Command::new(&exe);
+        if let Some(name) = arg0 {
+            cmd.arg0(name);
+        }
+        let child = cmd.args(HELPER_ARGS).env("BAA_TEST_HELPER", "1").spawn().unwrap();
+        wait_until_running(child.id(), &exe);
+        (child, exe, dir)
+    }
 
-        let procs = MacOs.processes().unwrap();
+    fn list_then_stop(mut child: std::process::Child, dir: &std::path::Path) -> (u32, Vec<Process>) {
+        let procs = MacOs.processes();
         let _ = child.kill();
         let _ = child.wait();
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir);
+        (child.id(), procs.unwrap())
+    }
 
-        let me = procs.iter().find(|p| p.pid == child.id()).expect("child is listed");
+    /// The helper's path has spaces and is longer than 16 characters.
+    #[test]
+    fn live_processes_report_names_with_spaces() {
+        let (child, exe, dir) = spawn_helper("baa core test", "Baa Test Helper (Spaces)", None);
+        let (pid, procs) = list_then_stop(child, &dir);
+
+        let me = procs.iter().find(|p| p.pid == pid).expect("helper is listed");
         assert_eq!(me.name, "Baa Test Helper (Spaces)");
-        assert_eq!(me.command, format!("{} 30", exe.display()));
+        assert_eq!(me.command, format!("{} {}", exe.display(), HELPER_ARGS.join(" ")));
         assert_eq!(me.ppid, std::process::id());
         assert!(me.rss_bytes > 0);
         assert!(procs.iter().all(|p| !p.name.is_empty()), "every process has a name");
@@ -297,21 +354,12 @@ mod tests {
     /// Like Claude Code: the file is named after a version, but it was started as `baa-alias`.
     #[test]
     fn live_processes_prefer_the_name_a_program_was_started_as() {
-        use std::os::unix::process::CommandExt;
-        let dir: PathBuf = std::env::temp_dir().join(format!("baa-core-alias-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("2.1.327");
-        std::fs::copy("/bin/sleep", &exe).unwrap();
-        let mut child = Command::new(&exe).arg0("baa-alias").arg("30").spawn().unwrap();
+        let (child, _exe, dir) = spawn_helper("baa-core-alias", "2.1.327", Some("baa-alias"));
+        let (pid, procs) = list_then_stop(child, &dir);
 
-        let procs = MacOs.processes().unwrap();
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = std::fs::remove_dir_all(&dir);
-
-        let me = procs.iter().find(|p| p.pid == child.id()).expect("child is listed");
+        let me = procs.iter().find(|p| p.pid == pid).expect("helper is listed");
         assert_eq!(me.name, "baa-alias");
-        assert_eq!(me.command, "baa-alias 30");
+        assert_eq!(me.command, format!("baa-alias {}", HELPER_ARGS.join(" ")));
     }
 
     #[test]
