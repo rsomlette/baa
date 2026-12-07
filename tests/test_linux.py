@@ -1,7 +1,10 @@
 import importlib.util
+import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
+from unittest import mock
 from unittest.mock import patch
 import subprocess
 
@@ -63,6 +66,64 @@ class LinuxTests(unittest.TestCase):
         devices, processes = baa.gpu_info()
         self.assertEqual(len(devices), 1)
         self.assertEqual(processes, [])
+
+
+
+class CoreClientTests(unittest.TestCase):
+    """The client only starts the core, reads its lines and forwards commands."""
+
+    def load(self):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'linux'))
+        import core_client
+        return core_client
+
+    def test_lines_arrive_as_messages_and_commands_reach_the_core(self):
+        core_client = self.load()
+        seen = []
+        done = threading.Event()
+
+        def on_message(message):
+            seen.append(message)
+            if message.get('type') == 'echo':
+                done.set()
+        # A stand-in core: prints a state line, then echoes every command it is sent.
+        script = ('echo \'{"type":"state","free_pct":42}\'; echo "not json"; '
+                  'while read c; do echo "{\\"type\\":\\"echo\\",\\"c\\":\\"$c\\"}"; done')
+        client = core_client.CoreClient(on_message, command=['/bin/sh', '-c', script])
+        client.start()
+        client.send('free agent-1')
+        self.assertTrue(done.wait(5))
+        client.stop()
+        self.assertEqual(seen[0], {'type': 'state', 'free_pct': 42})
+        self.assertEqual(seen[1], {'type': 'echo', 'c': 'free agent-1'})
+        # stop() sends `quit`, which the stand-in echoes too; the junk line produced nothing.
+        self.assertEqual([m['type'] for m in seen], ['state', 'echo', 'echo'])
+
+    def test_sending_after_the_core_has_gone_is_harmless(self):
+        core_client = self.load()
+        client = core_client.CoreClient(lambda m: None, command=['/bin/true'])
+        client.start()
+        client.process.wait()
+        client.send('free x')
+        client.stop()
+
+    def test_the_core_is_found_by_environment_override(self):
+        core_client = self.load()
+        with mock.patch.dict(os.environ, {'BAA_CORE': '/bin/sh'}):
+            self.assertEqual(core_client.find_core(), '/bin/sh')
+
+
+class WindowWordingTests(unittest.TestCase):
+    def test_sizes_read_like_the_mac_app(self):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'linux'))
+        try:
+            import window
+        except (ImportError, ValueError) as exc:
+            self.skipTest(f'GTK is not available: {exc}')
+        self.assertEqual(window.size(3.5 * 1073741824), '3.5 GB')
+        self.assertEqual(window.size(300 * 1048576), '300 MB')
 
 
 if __name__ == '__main__':

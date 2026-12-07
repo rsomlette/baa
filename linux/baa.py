@@ -6,8 +6,10 @@ import io
 import os
 from pathlib import Path
 import signal
+import shutil
 import subprocess
 import sys
+import threading
 import time
 
 
@@ -114,16 +116,69 @@ def gpu_info():
         return None
 
 
+def play_baa():
+    """The little baa when freeing actually frees something."""
+    wav = Path(__file__).resolve().parent.parent / 'sounds' / 'baa.wav'
+    for player in ('pw-play', 'paplay', 'aplay'):
+        if shutil.which(player) and wav.exists():
+            subprocess.Popen([player, str(wav)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+
+
 def tray():
     import gi
     gi.require_version('Gtk', '3.0')
     gi.require_version('AyatanaAppIndicator3', '0.1')
     from gi.repository import Gtk, GLib, AyatanaAppIndicator3 as Indicator
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from core_client import CoreClient, find_core
+    from window import BaaWindow, size
 
     icon = str(Path(__file__).resolve().parent.parent / 'icon' / 'icon_1024.png')
     indicator = Indicator.Indicator.new('baa-linux', icon, Indicator.IndicatorCategory.SYSTEM_SERVICES)
     indicator.set_status(Indicator.IndicatorStatus.ACTIVE)
-    state = {'level': None, 'last_notice': 0, 'gpu': {}}
+    state = {'gpu': {}, 'last': None}
+
+    client = CoreClient(lambda message: on_message(message), post=GLib.idle_add)
+    window = BaaWindow(client, Gtk.main_quit)
+
+    def show_window(_item=None):
+        window.show_all()
+        window.limits.set_visible(False)
+        window.present()
+        window.refresh()
+        client.send('disk-scan 900')
+
+    def notify(notice):
+        """A desktop notification; when it has a button, pressing it sends the command to the core."""
+        body = '\n'.join(part for part in (notice['subtitle'], notice['body']) if part)
+        command = ['notify-send', '-a', 'Baa', '-i', icon, notice['title'], body]
+        action = notice.get('action')
+        if notice.get('button') and action:
+            command[1:1] = ['--action=do=' + notice['button'], '--wait']
+
+        def run():
+            try:
+                result = subprocess.run(command, capture_output=True, text=True, timeout=600)
+            except (OSError, subprocess.SubprocessError):
+                return
+            if action and result.stdout.strip() == 'do':
+                client.send(f'{action["kind"]} {action["id"]}')
+        threading.Thread(target=run, daemon=True).start()
+
+    def on_message(message):
+        kind = message.get('type')
+        if kind == 'state':
+            state['last'] = message
+            window.update(message)
+            refresh_tray(message)
+        elif kind == 'notice':
+            notify(message)
+        elif kind == 'toast':
+            window.flash(message['text'])
+        elif kind == 'sheared':
+            if state['last'] and not state['last']['settings']['muted']:
+                play_baa()
 
     def stop_process(_item, process, gpu_memory=None):
         rss, pid, start, name = process
@@ -152,7 +207,7 @@ def tray():
             error.format_secondary_text(str(exc))
             error.run()
             error.destroy()
-        refresh()
+        client.send('tick')
 
     def add(menu, text, callback=None):
         item = Gtk.MenuItem(label=text)
@@ -163,27 +218,35 @@ def tray():
         menu.append(item)
         return item
 
-    def refresh():
+    def refresh_tray(st):
+        """The panel label and the menu. The rules and numbers all come from the core."""
         try:
-            total, available = memory_info()
-            percent = available * 100 / total
-            level = level_for(percent)
-            indicator.set_label(f'{dot(percent)} {percent:.0f}% free', '🟢 100% free')
-            indicator.set_title(f'Baa: {human(available)} available of {human(total)}')
-            menu = Gtk.Menu()
-            add(menu, f'{dot(percent)} RAM available: {human(available)} / {human(total)} ({percent:.0f}%)')
-            disk = os.statvfs(str(Path.home()))
-            disk_percent = 100 * disk.f_bavail / disk.f_blocks if disk.f_blocks else 100
-            add(menu, f'{dot(disk_percent)} Home disk available: {human(disk.f_bavail * disk.f_frsize)} ({disk_percent:.0f}%)')
-            menu.append(Gtk.SeparatorMenuItem())
+            h, percent = st['health'], st['free_pct']
             gpu = gpu_info()
+            label = f'{h["dot"]} {percent}% free'
+            if gpu and gpu[0][0][2]:
+                first_gpu = 100 * gpu[0][0][3] / gpu[0][0][2]
+                label = f'{h["dot"]} RAM {percent}% | {dot(first_gpu)} GPU {first_gpu:.0f}% free'
+            indicator.set_label(label, '🟢 RAM 100% | 🟢 GPU 100% free')
+            mem = st['memory']
+            indicator.set_title(f'Baa: {human(mem["available_bytes"])} available of {human(mem["total_bytes"])}')
+            menu = Gtk.Menu()
+            add(menu, 'Open Baa…', show_window)
+            menu.append(Gtk.SeparatorMenuItem())
+            add(menu, f'{h["dot"]} RAM {h["title"]}: {human(mem["available_bytes"])} / {human(mem["total_bytes"])} ({percent}%)')
+            add(menu, h['line'])
+            disk = st['disk']
+            if disk['total_bytes']:
+                disk_percent = 100 * disk['free_bytes'] / disk['total_bytes']
+                add(menu, f'{dot(disk_percent)} Home disk available: {human(disk["free_bytes"])} ({disk_percent:.0f}%)')
+            if st['findings']:
+                menu.append(Gtk.SeparatorMenuItem())
+                add(menu, f'🧶 {len(st["findings"])} leftovers · {size(st["freeable_bytes"])}')
+                add(menu, f'✂️  Shear all ({size(st["freeable_bytes"])})', lambda _i: client.send('free-all'))
+            menu.append(Gtk.SeparatorMenuItem())
             current_processes = processes()
             if gpu:
                 devices, gpu_processes = gpu
-                if devices[0][2]:
-                    first_gpu = 100 * devices[0][3] / devices[0][2]
-                    indicator.set_label(f'{dot(percent)} RAM {percent:.0f}% | {dot(first_gpu)} GPU {first_gpu:.0f}% free',
-                                        '🟢 RAM 100% | 🟢 GPU 100% free')
                 by_pid = {process[1]: process for process in current_processes}
                 for uuid, name, gpu_total, gpu_free, utilization in devices:
                     gpu_percent = 100 * gpu_free / gpu_total if gpu_total else 0
@@ -191,21 +254,11 @@ def tray():
                     add(menu, f'GPU utilization: {utilization}%')
                     for _, pid, process_name, used in sorted((p for p in gpu_processes if p[0] == uuid), key=lambda p: p[3], reverse=True)[:10]:
                         process = by_pid.get(pid)
-                        label = f'{Path(process_name).name[:25]} | {human(used)} VRAM | PID {pid}'
-                        item = add(menu, label)
+                        item = add(menu, f'{Path(process_name).name[:25]} | {human(used)} VRAM | PID {pid}')
                         if process:
                             item.set_sensitive(True)
                             item.connect('activate', stop_process, process, used)
-                    gpu_level = level_for(gpu_percent)
-                    previous, last = state['gpu'].get(uuid, (None, 0))
-                    now = time.monotonic()
-                    if gpu_level != 'normal' and (gpu_level != previous or now - last > 900):
-                        top_gpu = sorted(((p[3], Path(p[2]).name) for p in gpu_processes if p[0] == uuid), reverse=True)
-                        detail = f' Biggest: {culprits(top_gpu)}.' if top_gpu else ''
-                        subprocess.Popen(['notify-send', '-a', 'Baa', 'GPU memory running low',
-                                          f'{name}: {gpu_percent:.0f}% VRAM free ({human(gpu_free)}).{detail}'])
-                        last = now
-                    state['gpu'][uuid] = (gpu_level, last)
+                    notify_gpu(uuid, name, gpu_percent, gpu_free, gpu_processes)
                 menu.append(Gtk.SeparatorMenuItem())
             add(menu, 'Largest processes (click to review)')
             for process in current_processes[:10]:
@@ -214,30 +267,49 @@ def tray():
                 item.set_sensitive(True)
                 item.connect('activate', stop_process, process)
             menu.append(Gtk.SeparatorMenuItem())
-            add(menu, 'Refresh', lambda _: refresh())
+            add(menu, 'Refresh', lambda _: client.send('tick'))
             add(menu, 'Quit Baa', lambda _: Gtk.main_quit())
             menu.show_all()
             indicator.set_menu(menu)
-            now = time.monotonic()
-            if level != 'normal' and (level != state['level'] or now - state['last_notice'] > 900):
-                top = culprits([(rss, name) for rss, _, _, name in current_processes])
-                detail = f' Biggest: {top}.' if top else ''
-                subprocess.Popen(['notify-send', '-a', 'Baa', 'Memory running low',
-                                  f'{percent:.0f}% available ({human(available)}).{detail}'])
-                state['last_notice'] = now
-            state['level'] = level
         except (OSError, ValueError, KeyError) as exc:
             print(f'Baa refresh failed: {exc}', file=sys.stderr)
-        return True
 
-    refresh()
-    GLib.timeout_add_seconds(10, refresh)
-    Gtk.main()
+    def notify_gpu(uuid, name, gpu_percent, gpu_free, gpu_processes):
+        """GPU memory is read here (NVIDIA only), so its warning is raised here, with the same limits."""
+        gpu_level = level_for(gpu_percent)
+        previous, last = state['gpu'].get(uuid, (None, 0))
+        now = time.monotonic()
+        if gpu_level != 'normal' and (gpu_level != previous or now - last > 900):
+            top_gpu = sorted(((p[3], Path(p[2]).name) for p in gpu_processes if p[0] == uuid), reverse=True)
+            detail = f' Biggest: {culprits(top_gpu)}.' if top_gpu else ''
+            subprocess.Popen(['notify-send', '-a', 'Baa', 'GPU memory running low',
+                              f'{name}: {gpu_percent:.0f}% VRAM free ({human(gpu_free)}).{detail}'])
+            last = now
+        state['gpu'][uuid] = (gpu_level, last)
+
+    if not find_core():
+        menu = Gtk.Menu()
+        add(menu, 'baa-core is not built. Run: cd core && cargo build --release')
+        add(menu, 'Quit Baa', lambda _: Gtk.main_quit())
+        menu.show_all()
+        indicator.set_menu(menu)
+        indicator.set_label('⚪ Baa', 'Baa')
+        Gtk.main()
+        return
+    client.on_exit = lambda: (print('baa-core stopped', file=sys.stderr), Gtk.main_quit())
+    client.start()
+    if '--show' in sys.argv:
+        GLib.idle_add(show_window)
+    try:
+        Gtk.main()
+    finally:
+        client.stop()
 
 
 def main():
     parser = argparse.ArgumentParser(description='Baa Linux memory monitor')
     parser.add_argument('--status', action='store_true', help='print memory and largest processes')
+    parser.add_argument('--show', action='store_true', help='open the window at start')
     args = parser.parse_args()
     if args.status:
         total, available = memory_info()

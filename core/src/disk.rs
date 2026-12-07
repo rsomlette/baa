@@ -353,7 +353,7 @@ impl Scanner<'_> {
                         let name = repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                         out.push(Junk {
                             id: format!("leftover-{}", hash(&w)), icon: "🌿".into(), title: format!("Worktree of {name}"),
-                            detail: format!("{} · {} · clean and pushed, untouched 3+ days · removed with git worktree remove",
+                            detail: format!("{} · {} · clean and pushed, untouched 3+ days",
                                 wt.file_name().unwrap().to_string_lossy(), if branch.is_empty() { "detached".to_string() } else { branch.clone() }),
                             bytes: bytes as f64,
                             fix: Fix::Run("git".into(), vec!["-C".into(), repo.to_string_lossy().into_owned(), "worktree".into(), "remove".into(), w]),
