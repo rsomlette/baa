@@ -1,0 +1,7 @@
+{
+  "uuid": "baa@baa.local",
+  "name": "Baa",
+  "description": "RAM and disk monitor popover, driven by baa-core watch",
+  "shell-version": ["49", "50"],
+  "url": "https://github.com/rsomlette/baa"
+}
