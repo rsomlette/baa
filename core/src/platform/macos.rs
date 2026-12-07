@@ -1,4 +1,4 @@
-//! macOS probes. Written from the existing Swift code (`Mem`, `readProcs`) and NOT yet run on a Mac.
+//! macOS probes. Written from the existing Swift code (`Mem`, `readProcs`).
 use super::Platform;
 use crate::model::{Memory, Process};
 use std::io;
@@ -24,10 +24,27 @@ impl Platform for MacOs {
 
     fn processes(&self) -> io::Result<Vec<Process>> {
         let uid = unsafe { libc::getuid() };
+        // `command` must be the last column: macOS `ps` cuts every column but the last to a fixed
+        // width (e.g. `comm` becomes `/Applications/Cl`). So there is no `comm` here; the name
+        // comes from the kernel instead.
         let out = Command::new("/bin/ps")
-            .args(["-axo", "pid=,ppid=,uid=,rss=,etime=,comm=,command="])
+            .args(["-axo", "pid=,ppid=,uid=,rss=,etime=,command="])
             .output()?;
-        Ok(parse_ps(&String::from_utf8_lossy(&out.stdout)).into_iter().filter(|p| p.uid == uid).collect())
+        let mut procs: Vec<Process> =
+            parse_ps(&String::from_utf8_lossy(&out.stdout)).into_iter().filter(|p| p.uid == uid).collect();
+        for p in &mut procs {
+            // A program started by bare name (`claude --continue`) keeps that name: its file may be
+            // called something unhelpful, like Claude Code's `versions/2.1.327`. Otherwise argv[0] is
+            // a path that may contain spaces, so the kernel's path is the reliable source.
+            let started_by_bare_name = !p.name.is_empty() && !p.command.starts_with('/') && p.command.starts_with(p.name.as_str());
+            if started_by_bare_name {
+                continue;
+            }
+            if let Some(name) = executable_name(p.pid) {
+                p.name = name;
+            }
+        }
+        Ok(procs)
     }
 }
 
@@ -37,6 +54,20 @@ fn sysctl<T: std::str::FromStr>(name: &str) -> io::Result<T> {
         .trim()
         .parse()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("sysctl {name} unreadable")))
+}
+
+/// Base name of the process's executable, from the kernel. Full length, spaces kept.
+/// `None` when the process is gone or not readable by us.
+pub(crate) fn executable_name(pid: u32) -> Option<String> {
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let len = unsafe { libc::proc_pidpath(pid as libc::c_int, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if len <= 0 {
+        return None;
+    }
+    buf.truncate(len as usize);
+    let path = String::from_utf8_lossy(&buf);
+    let name = path.rsplit('/').next()?;
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// `etime` looks like `[[dd-]hh:]mm:ss`.
@@ -49,21 +80,34 @@ pub(crate) fn parse_etime(text: &str) -> u64 {
     days * 86_400 + secs
 }
 
+/// Splits off `n` whitespace-separated fields and returns them with the rest of the line untouched.
+fn split_fields<const N: usize>(line: &str) -> Option<([&str; N], &str)> {
+    let mut fields = [""; N];
+    let mut rest = line;
+    for field in &mut fields {
+        rest = rest.trim_start();
+        let end = rest.find(char::is_whitespace)?;
+        *field = &rest[..end];
+        rest = &rest[end..];
+    }
+    Some((fields, rest.trim()))
+}
+
+/// Parses `ps -o pid=,ppid=,uid=,rss=,etime=,command=`. `name` is a best guess from the command
+/// line (wrong when the executable path has spaces); `processes` replaces it with the real one.
 pub(crate) fn parse_ps(text: &str) -> Vec<Process> {
     text.lines()
         .filter_map(|line| {
-            let mut it = line.split_whitespace();
-            let (pid, ppid, uid, rss_kb, etime, comm) =
-                (it.next()?, it.next()?, it.next()?, it.next()?, it.next()?, it.next()?);
-            let command = it.collect::<Vec<_>>().join(" ");
+            let ([pid, ppid, uid, rss_kb, etime], command) = split_fields::<5>(line)?;
+            let argv0 = command.split_whitespace().next().unwrap_or("");
             Some(Process {
                 pid: pid.parse().ok()?,
                 ppid: ppid.parse().ok()?,
                 uid: uid.parse().ok()?,
                 rss_bytes: rss_kb.parse::<u64>().ok()? * 1024,
                 elapsed_secs: parse_etime(etime),
-                name: comm.rsplit('/').next().unwrap_or(comm).to_string(),
-                command,
+                name: argv0.rsplit('/').next().unwrap_or(argv0).to_string(),
+                command: command.to_string(),
             })
         })
         .collect()
@@ -72,6 +116,7 @@ pub(crate) fn parse_ps(text: &str) -> Vec<Process> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn etime_formats() {
@@ -80,12 +125,109 @@ mod tests {
         assert_eq!(parse_etime("2-00:00:10"), 172_810);
     }
 
+    /// Lines as macOS `ps -axo pid=,ppid=,uid=,rss=,etime=,command=` prints them.
+    const PS_OUTPUT: &str = "\
+42961     1   501 534224 13-15:48:39 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+77767 77696   501 503792    01:33:53 /Applications/Claude.app/Contents/Frameworks/Claude Helper (Renderer).app/Contents/MacOS/Claude Helper (Renderer) --type=renderer --lang=en-US
+85800 83436   501 226272 18-17:57:02 claude --continue
+  412     1     0  20480    01:00:00 /usr/bin/node  server.js   --port  8080
+    1     0     0  12000 30-00:00:00 /sbin/launchd
+";
+
     #[test]
-    fn ps_line_parses() {
-        let p = parse_ps("  412     1   501  20480  01:00:00 /usr/bin/node /usr/bin/node server.js\n");
-        assert_eq!(p.len(), 1);
-        assert_eq!((p[0].pid, p[0].uid, p[0].rss_bytes, p[0].elapsed_secs), (412, 501, 20480 * 1024, 3600));
-        assert_eq!(p[0].name, "node");
-        assert_eq!(p[0].command, "/usr/bin/node server.js");
+    fn ps_output_parses_every_line() {
+        let p = parse_ps(PS_OUTPUT);
+        assert_eq!(p.iter().map(|p| p.pid).collect::<Vec<_>>(), [42961, 77767, 85800, 412, 1]);
+        assert_eq!((p[0].ppid, p[0].uid, p[0].rss_bytes), (1, 501, 534_224 * 1024));
+        assert_eq!(p[0].elapsed_secs, 13 * 86_400 + 15 * 3600 + 48 * 60 + 39);
+        assert_eq!(p[2].elapsed_secs, 18 * 86_400 + 17 * 3600 + 57 * 60 + 2);
+    }
+
+    #[test]
+    fn command_is_kept_whole() {
+        let p = parse_ps(PS_OUTPUT);
+        // Long paths are not cut, spaces inside the path survive, spacing between arguments is kept.
+        assert_eq!(
+            p[0].command,
+            "/System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine"
+        );
+        assert_eq!(
+            p[1].command,
+            "/Applications/Claude.app/Contents/Frameworks/Claude Helper (Renderer).app/Contents/MacOS/Claude Helper (Renderer) --type=renderer --lang=en-US"
+        );
+        assert_eq!(p[3].command, "/usr/bin/node  server.js   --port  8080");
+        assert_eq!(p[4].command, "/sbin/launchd");
+    }
+
+    #[test]
+    fn fallback_name_is_never_truncated() {
+        let p = parse_ps(PS_OUTPUT);
+        assert_eq!(p[0].name, "com.apple.Virtualization.VirtualMachine");
+        assert_eq!(p[2].name, "claude");
+        assert_eq!(p[3].name, "node");
+        assert_eq!(p[4].name, "launchd");
+    }
+
+    #[test]
+    fn short_or_garbage_lines_are_skipped() {
+        assert!(parse_ps("").is_empty());
+        assert!(parse_ps("  412     1   501").is_empty());
+        assert!(parse_ps("abc 1 501 100 00:01 /bin/sh").is_empty());
+    }
+
+    #[test]
+    fn executable_name_of_this_process_is_full_length() {
+        let exe = std::env::current_exe().unwrap();
+        let expected = exe.file_name().unwrap().to_str().unwrap();
+        assert!(expected.len() > 16, "test binary name should be longer than ps's comm column");
+        assert_eq!(executable_name(std::process::id()).as_deref(), Some(expected));
+    }
+
+    #[test]
+    fn executable_name_of_missing_process_is_none() {
+        assert_eq!(executable_name(u32::MAX >> 1), None);
+    }
+
+    /// Runs a copy of `sleep` whose path has spaces and is longer than 16 characters, then checks
+    /// that the live process list reports it correctly.
+    #[test]
+    fn live_processes_report_names_with_spaces() {
+        let dir: PathBuf = std::env::temp_dir().join(format!("baa core test {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Baa Test Helper (Spaces)");
+        std::fs::copy("/bin/sleep", &exe).unwrap();
+        let mut child = Command::new(&exe).arg("30").spawn().unwrap();
+
+        let procs = MacOs.processes().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let me = procs.iter().find(|p| p.pid == child.id()).expect("child is listed");
+        assert_eq!(me.name, "Baa Test Helper (Spaces)");
+        assert_eq!(me.command, format!("{} 30", exe.display()));
+        assert_eq!(me.ppid, std::process::id());
+        assert!(me.rss_bytes > 0);
+        assert!(procs.iter().all(|p| !p.name.is_empty()), "every process has a name");
+    }
+
+    /// Like Claude Code: the file is named after a version, but it was started as `baa-alias`.
+    #[test]
+    fn live_processes_prefer_the_name_a_program_was_started_as() {
+        use std::os::unix::process::CommandExt;
+        let dir: PathBuf = std::env::temp_dir().join(format!("baa-core-alias-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("2.1.327");
+        std::fs::copy("/bin/sleep", &exe).unwrap();
+        let mut child = Command::new(&exe).arg0("baa-alias").arg("30").spawn().unwrap();
+
+        let procs = MacOs.processes().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let me = procs.iter().find(|p| p.pid == child.id()).expect("child is listed");
+        assert_eq!(me.name, "baa-alias");
+        assert_eq!(me.command, "baa-alias 30");
     }
 }
