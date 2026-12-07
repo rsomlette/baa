@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::process::Command;
 
+#[derive(Clone, Copy)]
 pub struct MacOs;
 
 impl Platform for MacOs {
@@ -20,6 +21,12 @@ impl Platform for MacOs {
             total_bytes: total,
             available_bytes: (total as f64 * free_percent / 100.0) as u64,
             free_percent,
+            swap_used_bytes: Command::new("/usr/sbin/sysctl")
+                .args(["-n", "vm.swapusage"])
+                .output()
+                .ok()
+                .map(|o| super::parse_swap_used(&String::from_utf8_lossy(&o.stdout)))
+                .unwrap_or(0),
         })
     }
 

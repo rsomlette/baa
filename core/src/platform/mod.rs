@@ -13,7 +13,22 @@ pub(crate) mod lsof;
 #[cfg(target_os = "macos")]
 mod macos;
 
-pub trait Platform {
+/// `sysctl -n vm.swapusage` prints `total = 2048.00M  used = 1024.50M  free = 1023.50M  (encrypted)`.
+#[allow(dead_code)] // parsed on every OS so its test runs everywhere; only macOS calls it
+pub(crate) fn parse_swap_used(text: &str) -> u64 {
+    let Some(rest) = text.split("used =").nth(1) else { return 0 };
+    let token = rest.split_whitespace().next().unwrap_or("");
+    let (num, unit) = token.split_at(token.len().saturating_sub(1));
+    let mult = match unit {
+        "K" => 1024.0,
+        "M" => 1_048_576.0,
+        "G" => 1_073_741_824.0,
+        _ => return 0,
+    };
+    (num.parse::<f64>().unwrap_or(0.0) * mult) as u64
+}
+
+pub trait Platform: Send + Sync {
     fn name(&self) -> &'static str;
     fn memory(&self) -> io::Result<Memory>;
     /// The current user's processes, in any order.
@@ -34,12 +49,12 @@ pub trait Platform {
 }
 
 #[cfg(target_os = "linux")]
-pub fn current() -> impl Platform {
+pub fn current() -> impl Platform + Copy + Send + Sync + 'static {
     linux::Linux
 }
 
 #[cfg(target_os = "macos")]
-pub fn current() -> impl Platform {
+pub fn current() -> impl Platform + Copy + Send + Sync + 'static {
     macos::MacOs
 }
 
@@ -61,4 +76,17 @@ pub fn disk(path: &Path) -> io::Result<Disk> {
         available_bytes: available,
         free_percent: percent(available, total),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_swap_used;
+
+    #[test]
+    fn swap_usage_is_read_in_any_unit() {
+        assert_eq!(parse_swap_used("vm.swapusage: total = 2048.00M  used = 1024.50M  free = 1023.50M  (encrypted)"), 1074266112);
+        assert_eq!(parse_swap_used("total = 1.00G  used = 0.50G  free = 0.50G"), 536870912);
+        assert_eq!(parse_swap_used("total = 0.00M  used = 0.00M  free = 0.00M"), 0);
+        assert_eq!(parse_swap_used("garbage"), 0);
+    }
 }

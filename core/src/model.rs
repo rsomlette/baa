@@ -7,6 +7,8 @@ pub struct Memory {
     pub available_bytes: u64,
     /// 0..=100. Linux: MemAvailable / MemTotal. macOS: kern.memorystatus_level.
     pub free_percent: f64,
+    /// Swap in use.
+    pub swap_used_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

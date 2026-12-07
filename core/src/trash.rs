@@ -44,7 +44,7 @@ fn percent_encode(path: &str) -> String {
     out
 }
 
-fn local_timestamp() -> String {
+pub(crate) fn local_timestamp() -> String {
     unsafe {
         let now = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();

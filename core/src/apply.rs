@@ -8,17 +8,10 @@ use std::time::Duration;
 pub fn apply(platform: &dyn Platform, fix: &Fix, own_pid: u32, grace: Duration) -> io::Result<()> {
     match fix {
         Fix::Kill(pids) => {
-            let targets: Vec<u32> = pids.iter().copied().filter(|p| *p > 1 && *p != own_pid).collect();
-            // Children first, so a parent cannot respawn them.
-            for pid in targets.iter().rev() {
-                unsafe { libc::kill(*pid as libc::pid_t, libc::SIGTERM) };
-            }
+            let targets = killable(pids, own_pid);
+            terminate(&targets);
             std::thread::sleep(grace);
-            for pid in &targets {
-                if unsafe { libc::kill(*pid as libc::pid_t, 0) } == 0 && !is_zombie(*pid) {
-                    unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL) };
-                }
-            }
+            escalate(&targets);
             Ok(())
         }
         Fix::Quit(app) => platform.quit_app(app),
@@ -41,6 +34,54 @@ pub fn apply(platform: &dyn Platform, fix: &Fix, own_pid: u32, grace: Duration) 
             }
         }
     }
+}
+
+fn killable(pids: &[u32], own_pid: u32) -> Vec<u32> {
+    pids.iter().copied().filter(|p| *p > 1 && *p != own_pid).collect()
+}
+
+/// Ask nicely. Children first, so a parent cannot respawn them.
+fn terminate(targets: &[u32]) {
+    for pid in targets.iter().rev() {
+        unsafe { libc::kill(*pid as libc::pid_t, libc::SIGTERM) };
+    }
+}
+
+/// Whatever ignored the request gets killed.
+fn escalate(targets: &[u32]) {
+    for pid in targets {
+        if unsafe { libc::kill(*pid as libc::pid_t, 0) } == 0 && !is_zombie(*pid) {
+            unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL) };
+        }
+    }
+}
+
+/// Carry out several fixes with one grace period: everything is asked to stop first, then the
+/// stragglers are killed, so freeing 20 leftovers takes 4 seconds, not 80.
+pub fn apply_many(platform: &dyn Platform, fixes: &[&Fix], own_pid: u32, grace: Duration) -> io::Result<()> {
+    let mut asked: Vec<Vec<u32>> = Vec::new();
+    for f in fixes {
+        if let Fix::Kill(pids) = f {
+            let t = killable(pids, own_pid);
+            terminate(&t);
+            asked.push(t);
+        }
+    }
+    let mut first_error = None;
+    for f in fixes {
+        if !matches!(f, Fix::Kill(_)) {
+            if let Err(e) = apply(platform, f, own_pid, Duration::ZERO) {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    if !asked.is_empty() {
+        std::thread::sleep(grace);
+        for t in &asked {
+            escalate(t);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 /// A process that has exited but is waiting for its parent to collect it still answers kill(0).
@@ -70,6 +111,19 @@ mod tests {
         fn orphan_adopters(&self, _: &[Process]) -> HashSet<u32> { HashSet::new() }
         fn is_system_process(&self, _: &Process) -> bool { false }
         fn quit_app(&self, _: &str) -> io::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn apply_many_stops_everything_with_one_wait() {
+        let mut a = Command::new("sleep").arg("60").spawn().unwrap();
+        let mut b = Command::new("sh").args(["-c", "trap '' TERM; while :; do sleep 1; done"]).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let (fa, fb) = (Fix::Kill(vec![a.id()]), Fix::Kill(vec![b.id()]));
+        let started = std::time::Instant::now();
+        apply_many(&Nothing, &[&fa, &fb], std::process::id(), Duration::from_millis(400)).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        assert_eq!(a.wait().unwrap().signal(), Some(libc::SIGTERM));
+        assert_eq!(b.wait().unwrap().signal(), Some(libc::SIGKILL));
     }
 
     #[test]

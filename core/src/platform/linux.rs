@@ -5,6 +5,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+#[derive(Clone, Copy)]
 pub struct Linux;
 
 impl Platform for Linux {
@@ -162,7 +163,8 @@ pub(crate) fn parse_meminfo(text: &str) -> io::Result<Memory> {
     let (Some(total), Some(available)) = (value("MemTotal"), value("MemAvailable")) else {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "meminfo lacks MemTotal/MemAvailable"));
     };
-    Ok(Memory { total_bytes: total, available_bytes: available, free_percent: percent(available, total) })
+    let swap = value("SwapTotal").unwrap_or(0).saturating_sub(value("SwapFree").unwrap_or(0));
+    Ok(Memory { total_bytes: total, available_bytes: available, free_percent: percent(available, total), swap_used_bytes: swap })
 }
 
 pub(crate) fn parse_uptime(text: &str) -> f64 {
