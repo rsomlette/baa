@@ -27,8 +27,17 @@ pub struct Process {
     pub elapsed_secs: u64,
     /// Short name (executable base name).
     pub name: String,
+    /// Full path of the executable, or empty when the OS hides it.
+    pub exe: String,
     /// Full command line; may be empty when the OS hides it.
     pub command: String,
+    /// Memory the OS charges to the process. macOS: physical footprint (includes compressed
+    /// memory, like Activity Monitor). Linux: resident set size.
+    pub mem_bytes: u64,
+    /// Total CPU time used so far, in seconds.
+    pub cpu_secs: f64,
+    /// Current (macOS `ps %cpu`) or lifetime-average (Linux) CPU use; 100 = one core.
+    pub cpu_percent: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -68,4 +77,56 @@ pub fn percent(part: u64, whole: u64) -> f64 {
     } else {
         part as f64 * 100.0 / whole as f64
     }
+}
+
+// ---- findings: what the engine reports ---------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// Should have closed but didn't.
+    Ghost,
+    /// Left running by an AI agent.
+    Agent,
+    /// Big and idle.
+    Idle,
+    /// Stuck burning CPU.
+    Hot,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fix {
+    /// Stop these processes (SIGTERM, then SIGKILL if they linger).
+    Kill(Vec<u32>),
+    /// Ask a desktop app to quit (macOS only).
+    Quit(String),
+    /// Run a command, e.g. `xcrun simctl shutdown all`.
+    Run(String, Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Finding {
+    /// Stable between scans while the same processes run, e.g. `agent-4211`.
+    pub id: String,
+    pub kind: Kind,
+    pub title: String,
+    pub detail: String,
+    pub bytes: f64,
+    pub fix: Fix,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AppUsage {
+    pub name: String,
+    pub bytes: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Scan {
+    /// Biggest apps by memory, grouped by label.
+    pub apps: Vec<AppUsage>,
+    /// Largest first.
+    pub findings: Vec<Finding>,
+    pub freeable_bytes: f64,
 }

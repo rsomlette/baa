@@ -1,6 +1,7 @@
 //! macOS probes. Written from the existing Swift code (`Mem`, `readProcs`).
-use super::Platform;
+use super::{lsof, Platform};
 use crate::model::{Memory, Process};
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::process::Command;
 
@@ -28,11 +29,18 @@ impl Platform for MacOs {
         // width (e.g. `comm` becomes `/Applications/Cl`). So there is no `comm` here; the name
         // comes from the kernel instead.
         let out = Command::new("/bin/ps")
-            .args(["-axo", "pid=,ppid=,uid=,rss=,etime=,command="])
+            .args(["-axww", "-o", "pid=,ppid=,uid=,rss=,etime=,time=,%cpu=,command="])
             .output()?;
         let mut procs: Vec<Process> =
             parse_ps(&String::from_utf8_lossy(&out.stdout)).into_iter().filter(|p| p.uid == uid).collect();
         for p in &mut procs {
+            if let Some(path) = executable_path(p.pid) {
+                p.exe = path;
+            }
+            // Physical footprint is what Activity Monitor shows and includes compressed memory.
+            if let Some(bytes) = footprint(p.pid) {
+                p.mem_bytes = bytes;
+            }
             // A program started by bare name (`claude --continue`) keeps that name: its file may be
             // called something unhelpful, like Claude Code's `versions/2.1.327`. Otherwise argv[0] is
             // a path that may contain spaces, so the kernel's path is the reliable source.
@@ -40,12 +48,73 @@ impl Platform for MacOs {
             if started_by_bare_name {
                 continue;
             }
-            if let Some(name) = executable_name(p.pid) {
-                p.name = name;
+            if let Some(name) = p.exe.rsplit('/').next().filter(|n| !n.is_empty()) {
+                p.name = name.to_string();
             }
         }
         Ok(procs)
     }
+
+    fn listening_ports(&self) -> HashMap<u32, Vec<u16>> {
+        let uid = unsafe { libc::getuid() }.to_string();
+        let out = Command::new("/usr/sbin/lsof")
+            .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-u", &uid, "-Fpn"])
+            .output();
+        out.map(|o| lsof::parse_ports(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default()
+    }
+
+    fn working_dirs(&self, pids: &[u32]) -> HashMap<u32, String> {
+        if pids.is_empty() {
+            return HashMap::new();
+        }
+        let list = pids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        let out = Command::new("/usr/sbin/lsof").args(["-a", "-d", "cwd", "-p", &list, "-Fpn"]).output();
+        out.map(|o| lsof::parse_cwds(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default()
+    }
+
+    fn service_managed(&self, _procs: &[Process]) -> HashSet<u32> {
+        let out = Command::new("/bin/launchctl").arg("list").output();
+        out.map(|o| parse_launchctl(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default()
+    }
+
+    fn orphan_adopters(&self, _procs: &[Process]) -> HashSet<u32> {
+        HashSet::from([1])
+    }
+
+    fn is_system_process(&self, p: &Process) -> bool {
+        // Programs started by bare name are almost always macOS agents.
+        if !p.exe.starts_with('/') {
+            return true;
+        }
+        const SYSTEM: [&str; 9] = [
+            "/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/", "/Library/Apple/", "/Library/Developer/",
+            "/Library/PrivilegedHelperTools/", "/Library/Application Support/", "/private/",
+        ];
+        SYSTEM.iter().any(|prefix| p.exe.starts_with(prefix))
+            || [".app/", ".xpc/", ".framework/"].iter().any(|part| p.exe.contains(part))
+    }
+
+    fn quit_app(&self, name: &str) -> io::Result<()> {
+        let status = Command::new("/usr/bin/osascript").args(["-e", &format!("quit app \"{name}\"")]).status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("could not quit {name}")))
+        }
+    }
+}
+
+/// `launchctl list` prints `PID\tStatus\tLabel`; the PID column is `-` for jobs not running.
+pub(crate) fn parse_launchctl(text: &str) -> HashSet<u32> {
+    text.lines().filter_map(|l| l.split('\t').next()?.trim().parse().ok()).collect()
+}
+
+/// Physical footprint, as Activity Monitor shows it. `None` for processes we cannot inspect.
+fn footprint(pid: u32) -> Option<u64> {
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    let mut ptr = &mut info as *mut libc::rusage_info_v4 as libc::rusage_info_t;
+    let ok = unsafe { libc::proc_pid_rusage(pid as libc::c_int, libc::RUSAGE_INFO_V4, &mut ptr) };
+    (ok == 0).then_some(info.ri_phys_footprint)
 }
 
 fn sysctl<T: std::str::FromStr>(name: &str) -> io::Result<T> {
@@ -56,18 +125,28 @@ fn sysctl<T: std::str::FromStr>(name: &str) -> io::Result<T> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("sysctl {name} unreadable")))
 }
 
-/// Base name of the process's executable, from the kernel. Full length, spaces kept.
+/// Full path of the process's executable, from the kernel. Spaces kept, never cut.
 /// `None` when the process is gone or not readable by us.
-pub(crate) fn executable_name(pid: u32) -> Option<String> {
+pub(crate) fn executable_path(pid: u32) -> Option<String> {
     let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     let len = unsafe { libc::proc_pidpath(pid as libc::c_int, buf.as_mut_ptr().cast(), buf.len() as u32) };
     if len <= 0 {
         return None;
     }
     buf.truncate(len as usize);
-    let path = String::from_utf8_lossy(&buf);
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Base name of the process's executable, from the kernel.
+pub(crate) fn executable_name(pid: u32) -> Option<String> {
+    let path = executable_path(pid)?;
     let name = path.rsplit('/').next()?;
     (!name.is_empty()).then(|| name.to_string())
+}
+
+/// `time` looks like `[h:]mm:ss.cc` (CPU time).
+pub(crate) fn parse_clock(text: &str) -> f64 {
+    text.split(':').fold(0.0, |acc, part| acc * 60.0 + part.parse::<f64>().unwrap_or(0.0))
 }
 
 /// `etime` looks like `[[dd-]hh:]mm:ss`.
@@ -93,12 +172,12 @@ fn split_fields<const N: usize>(line: &str) -> Option<([&str; N], &str)> {
     Some((fields, rest.trim()))
 }
 
-/// Parses `ps -o pid=,ppid=,uid=,rss=,etime=,command=`. `name` is a best guess from the command
+/// Parses `ps -o pid=,ppid=,uid=,rss=,etime=,time=,%cpu=,command=`. `name` is a best guess from the command
 /// line (wrong when the executable path has spaces); `processes` replaces it with the real one.
 pub(crate) fn parse_ps(text: &str) -> Vec<Process> {
     text.lines()
         .filter_map(|line| {
-            let ([pid, ppid, uid, rss_kb, etime], command) = split_fields::<5>(line)?;
+            let ([pid, ppid, uid, rss_kb, etime, cpu_time, pcpu], command) = split_fields::<7>(line)?;
             let argv0 = command.split_whitespace().next().unwrap_or("");
             Some(Process {
                 pid: pid.parse().ok()?,
@@ -107,7 +186,11 @@ pub(crate) fn parse_ps(text: &str) -> Vec<Process> {
                 rss_bytes: rss_kb.parse::<u64>().ok()? * 1024,
                 elapsed_secs: parse_etime(etime),
                 name: argv0.rsplit('/').next().unwrap_or(argv0).to_string(),
+                exe: String::new(),
                 command: command.to_string(),
+                mem_bytes: rss_kb.parse::<u64>().ok()? * 1024,
+                cpu_secs: parse_clock(cpu_time),
+                cpu_percent: pcpu.parse().ok()?,
             })
         })
         .collect()
@@ -127,11 +210,11 @@ mod tests {
 
     /// Lines as macOS `ps -axo pid=,ppid=,uid=,rss=,etime=,command=` prints them.
     const PS_OUTPUT: &str = "\
-42961     1   501 534224 13-15:48:39 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
-77767 77696   501 503792    01:33:53 /Applications/Claude.app/Contents/Frameworks/Claude Helper (Renderer).app/Contents/MacOS/Claude Helper (Renderer) --type=renderer --lang=en-US
-85800 83436   501 226272 18-17:57:02 claude --continue
-  412     1     0  20480    01:00:00 /usr/bin/node  server.js   --port  8080
-    1     0     0  12000 30-00:00:00 /sbin/launchd
+42961     1   501 534224 13-15:48:39  4:05.12  0.3 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+77767 77696   501 503792    01:33:53 12:00.50 25.5 /Applications/Claude.app/Contents/Frameworks/Claude Helper (Renderer).app/Contents/MacOS/Claude Helper (Renderer) --type=renderer --lang=en-US
+85800 83436   501 226272 18-17:57:02 1:02:03.00  0.0 claude --continue
+  412     1     0  20480    01:00:00  0:00.10  0.0 /usr/bin/node  server.js   --port  8080
+    1     0     0  12000 30-00:00:00  9:59.99  0.1 /sbin/launchd
 ";
 
     #[test]
@@ -172,7 +255,7 @@ mod tests {
     fn short_or_garbage_lines_are_skipped() {
         assert!(parse_ps("").is_empty());
         assert!(parse_ps("  412     1   501").is_empty());
-        assert!(parse_ps("abc 1 501 100 00:01 /bin/sh").is_empty());
+        assert!(parse_ps("abc 1 501 100 00:01 0:00.01 0.0 /bin/sh").is_empty());
     }
 
     #[test]
@@ -229,5 +312,35 @@ mod tests {
         let me = procs.iter().find(|p| p.pid == child.id()).expect("child is listed");
         assert_eq!(me.name, "baa-alias");
         assert_eq!(me.command, "baa-alias 30");
+    }
+
+    #[test]
+    fn cpu_columns_parse() {
+        let p = parse_ps(PS_OUTPUT);
+        assert_eq!((p[1].cpu_secs, p[1].cpu_percent), (720.5, 25.5));
+        assert_eq!(p[2].cpu_secs, 3723.0);
+        assert_eq!(p[0].mem_bytes, 534_224 * 1024);
+    }
+
+    #[test]
+    fn clock_formats() {
+        assert_eq!(parse_clock("0:05.50"), 5.5);
+        assert_eq!(parse_clock("1:02:03.00"), 3723.0);
+    }
+
+    #[test]
+    fn launchctl_pids_skip_dashes() {
+        let pids = parse_launchctl("PID\tStatus\tLabel\n501\t0\tcom.apple.Dock\n-\t0\tcom.example.idle\n88\t0\tcom.example.agent\n");
+        assert_eq!(pids, HashSet::from([501, 88]));
+    }
+
+    #[test]
+    fn footprint_of_this_process_is_positive() {
+        assert!(footprint(std::process::id()).unwrap() > 0);
+    }
+
+    #[test]
+    fn executable_path_of_this_process_is_absolute() {
+        assert!(executable_path(std::process::id()).unwrap().starts_with('/'));
     }
 }

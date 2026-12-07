@@ -1,12 +1,15 @@
 //! The adapter: everything that differs between operating systems lives behind `Platform`.
 //! Rules, ranking and output live outside this folder and are written once.
 use crate::model::{percent, Disk, Memory, Process};
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::io;
 use std::path::Path;
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[allow(dead_code)] // parsed on every OS so its tests run everywhere; only macOS calls it
+pub(crate) mod lsof;
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -15,6 +18,19 @@ pub trait Platform {
     fn memory(&self) -> io::Result<Memory>;
     /// The current user's processes, in any order.
     fn processes(&self) -> io::Result<Vec<Process>>;
+    /// TCP ports each of the user's processes listens on.
+    fn listening_ports(&self) -> HashMap<u32, Vec<u16>>;
+    /// Working directory (full path) of each pid that can be read.
+    fn working_dirs(&self, pids: &[u32]) -> HashMap<u32, String>;
+    /// Processes the OS's service manager started on purpose (launchd / systemd units). Their
+    /// parent is init, but they are not orphans.
+    fn service_managed(&self, procs: &[Process]) -> HashSet<u32>;
+    /// Pids that adopt a process when its parent dies (init, or a user-level subreaper).
+    fn orphan_adopters(&self, procs: &[Process]) -> HashSet<u32>;
+    /// OS and vendor processes that must never be suggested for stopping.
+    fn is_system_process(&self, p: &Process) -> bool;
+    /// Ask a desktop app to quit. Not available everywhere.
+    fn quit_app(&self, name: &str) -> io::Result<()>;
 }
 
 #[cfg(target_os = "linux")]
