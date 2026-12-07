@@ -65,8 +65,28 @@ fn print_scan(s: &Scan) {
     }
 }
 
+/// Long-running mode for UIs: one JSON object per line, `{"status":..,"scan":..}`, every
+/// `interval` seconds. The engine lives across ticks, so idle and CPU history builds up.
+/// Ends when the reader closes the pipe.
+fn watch(platform: &impl Platform, interval: Duration) -> std::io::Result<()> {
+    use std::io::Write;
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+    let me = unsafe { libc::getuid() };
+    let mut engine = engine::Engine::new();
+    let mut out = std::io::stdout().lock();
+    loop {
+        let line = match (status(platform, &home), engine.scan(platform, now_secs(), me, std::process::id())) {
+            (Ok(st), Ok(sc)) => serde_json::json!({ "status": st, "scan": sc }),
+            (Err(e), _) | (_, Err(e)) => serde_json::json!({ "error": e.to_string() }),
+        };
+        writeln!(out, "{line}")?;
+        out.flush()?;
+        std::thread::sleep(interval);
+    }
+}
+
 fn usage() -> ExitCode {
-    eprintln!("usage: baa-core status [--json]\n       baa-core scan [--json]\n       baa-core free <id|all>");
+    eprintln!("usage: baa-core status [--json]\n       baa-core scan [--json]\n       baa-core watch [--interval SECONDS]\n       baa-core free <id|all>");
     ExitCode::from(2)
 }
 
@@ -106,6 +126,10 @@ fn main() -> ExitCode {
                 Ok(())
             }),
         },
+        Some("watch") => {
+            let secs = args.iter().position(|a| a == "--interval").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<f64>().ok()).unwrap_or(10.0);
+            watch(&platform, Duration::from_secs_f64(secs.max(1.0)))
+        }
         _ => return usage(),
     };
     match result {
