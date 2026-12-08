@@ -8,6 +8,54 @@ use std::process::Command;
 #[derive(Clone, Copy)]
 pub struct MacOs;
 
+mod cf {
+    use std::ffi::c_void;
+    pub type CFTypeRef = *const c_void;
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        pub static kCFURLVolumeAvailableCapacityForImportantUsageKey: CFTypeRef;
+        pub fn CFURLCreateFromFileSystemRepresentation(alloc: CFTypeRef, buffer: *const u8, len: isize, is_dir: u8) -> CFTypeRef;
+        pub fn CFURLCopyResourcePropertyForKey(url: CFTypeRef, key: CFTypeRef, value: *mut CFTypeRef, error: *mut CFTypeRef) -> u8;
+        pub fn CFNumberGetValue(number: CFTypeRef, kind: isize, value: *mut c_void) -> u8;
+        pub fn CFRelease(cf: CFTypeRef);
+    }
+    pub const K_CF_NUMBER_SINT64_TYPE: isize = 4;
+}
+
+/// Free space as Finder and the Swift app count it: what statvfs reports plus what macOS can
+/// reclaim on demand (purgeable files, local snapshots, caches). Without it the core shows tens
+/// of gigabytes less than the menu bar app and warns too early.
+pub(super) fn available_for_important_use(path: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    unsafe {
+        let url = cf::CFURLCreateFromFileSystemRepresentation(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize, 1);
+        if url.is_null() {
+            return None;
+        }
+        let mut value: cf::CFTypeRef = std::ptr::null();
+        let ok = cf::CFURLCopyResourcePropertyForKey(url, cf::kCFURLVolumeAvailableCapacityForImportantUsageKey, &mut value, std::ptr::null_mut());
+        cf::CFRelease(url);
+        if ok == 0 || value.is_null() {
+            return None;
+        }
+        let mut n: i64 = 0;
+        let read = cf::CFNumberGetValue(value, cf::K_CF_NUMBER_SINT64_TYPE, &mut n as *mut i64 as *mut std::ffi::c_void);
+        cf::CFRelease(value);
+        (read != 0 && n > 0).then_some(n as u64)
+    }
+}
+
+/// The kernel's record of `pid`: start time in microseconds since 1970. It cannot be read for a
+/// zombie (the call fails), and `pbi_status` says so if the process exits in between.
+pub(super) fn start_time(pid: u32) -> Option<u64> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let buffer = &mut info as *mut libc::proc_bsdinfo as *mut libc::c_void;
+    let n = unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, buffer, size) };
+    (n == size && info.pbi_status != libc::SZOMB).then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+
 impl Platform for MacOs {
     fn name(&self) -> &'static str {
         "macos"

@@ -46,6 +46,34 @@ pub trait Platform: Send + Sync {
     fn is_system_process(&self, p: &Process) -> bool;
     /// Ask a desktop app to quit. Not available everywhere.
     fn quit_app(&self, name: &str) -> io::Result<()>;
+    /// When `pid` started, in an OS-specific unit; None once it has exited, even while it waits
+    /// as a zombie for its parent. Comparing two readings tells "still the same running process"
+    /// apart from "gone" and from "the pid now belongs to someone else".
+    fn start_time(&self, pid: u32) -> Option<u64> {
+        start_time(pid)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn start_time(pid: u32) -> Option<u64> {
+    parse_stat_start(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+#[cfg(target_os = "macos")]
+pub fn start_time(pid: u32) -> Option<u64> {
+    macos::start_time(pid)
+}
+
+/// `/proc/<pid>/stat`: state is the first field after the `)` closing the name, start time
+/// (clock ticks since boot) the 20th. A zombie (`Z`) or dead (`X`) process has no start time.
+#[allow(dead_code)] // parsed on every OS so its test runs everywhere; only Linux calls it
+pub(crate) fn parse_stat_start(stat: &str) -> Option<u64> {
+    let mut fields = stat.get(stat.rfind(')')? + 2..)?.split_whitespace();
+    let state = fields.next()?;
+    if state == "Z" || state == "X" {
+        return None;
+    }
+    fields.nth(18)?.parse().ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -59,7 +87,8 @@ pub fn current() -> impl Platform + Copy + Send + Sync + 'static {
 }
 
 /// Free space on the filesystem holding `path`. statvfs behaves the same on Linux and macOS,
-/// so this is shared instead of being part of the trait.
+/// so this is shared instead of being part of the trait; on macOS the space the system can
+/// reclaim on demand is added, as Finder counts it.
 pub fn disk(path: &Path) -> io::Result<Disk> {
     let c_path = CString::new(path.to_string_lossy().as_bytes())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -70,6 +99,8 @@ pub fn disk(path: &Path) -> io::Result<Disk> {
     let block = stats.f_frsize as u64;
     let total = stats.f_blocks as u64 * block;
     let available = stats.f_bavail as u64 * block;
+    #[cfg(target_os = "macos")]
+    let available = macos::available_for_important_use(path).map_or(available, |a| a.max(available).min(total));
     Ok(Disk {
         path: path.display().to_string(),
         total_bytes: total,
@@ -80,7 +111,15 @@ pub fn disk(path: &Path) -> io::Result<Disk> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_swap_used;
+    use super::{parse_stat_start, parse_swap_used};
+
+    #[test]
+    fn stat_start_time_is_read_past_names_with_spaces_and_parens() {
+        let tail = "1 1 1 0 -1 4194560 100 0 0 0 5 3 0 0 20 0 1 0 98765 1000 50";
+        assert_eq!(parse_stat_start(&format!("42 (my (odd) app) S {tail}")), Some(98765));
+        assert_eq!(parse_stat_start(&format!("42 (sleep) Z {tail}")), None);
+        assert_eq!(parse_stat_start("42 (sleep) S 1 2"), None);
+    }
 
     #[test]
     fn swap_usage_is_read_in_any_unit() {

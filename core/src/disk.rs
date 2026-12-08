@@ -29,6 +29,14 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// What `find` printed, even if it exits 1. On a Mac it always does when it walks the home
+/// folder: Music, Photos Library and TV are privacy-protected and cannot be read, yet every
+/// match elsewhere was still printed. Only for listing; a "nothing found" check stays on `run`,
+/// where an error must not read as "nothing changed".
+fn find_paths(args: &[&str]) -> String {
+    Command::new("find").args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+}
+
 /// `du -sk` over the paths that exist; bytes.
 pub fn du(paths: &[PathBuf]) -> u64 {
     let existing: Vec<&PathBuf> = paths.iter().filter(|p| p.symlink_metadata().is_ok()).collect();
@@ -234,8 +242,8 @@ impl Scanner<'_> {
     /// Folders called `name` (with `marker` next to them if given) inside projects untouched for 30 days.
     fn project_dirs(&self, name: &str, marker: Option<&str>) -> Vec<PathBuf> {
         let lib = self.h("Library");
-        let found = run("find", &[&self.home.to_string_lossy(), "-maxdepth", "5", "(", "-path", &lib.to_string_lossy(), "-o", "-name", ".*", ")", "-prune",
-            "-o", "-type", "d", "-name", name, "-print", "-prune"]).unwrap_or_default();
+        let found = find_paths(&[&self.home.to_string_lossy(), "-maxdepth", "5", "(", "-path", &lib.to_string_lossy(), "-o", "-name", ".*", ")", "-prune",
+            "-o", "-type", "d", "-name", name, "-print", "-prune"]);
         found.lines().map(PathBuf::from).filter(|dir| {
             let project = dir.parent().unwrap_or(dir);
             if let Some(m) = marker {
@@ -315,11 +323,18 @@ impl Scanner<'_> {
             let pids: Vec<u32> = self.platform.processes().map(|ps| ps.iter().map(|p| p.pid).collect()).unwrap_or_default();
             self.platform.working_dirs(&pids).into_values().collect()
         };
-        let in_use = |p: &Path| busy.iter().any(|cwd| Path::new(cwd).starts_with(p));
+        // Compare resolved paths: /var and /private/var are one folder on a Mac.
+        let resolve = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let busy: Vec<PathBuf> = busy.iter().map(|cwd| resolve(Path::new(cwd))).collect();
+        let in_use = |p: &Path| {
+            let p = resolve(p);
+            busy.iter().any(|cwd| cwd.starts_with(&p))
+        };
 
         // Git worktrees that live under ~/worktrees or a repo's .claude/worktrees.
         let mut repos: Vec<PathBuf> = children(&self.h("Documents")).into_iter().filter(|r| r.join(".git").exists()).collect();
         repos.extend(children(&self.h("worktrees")).into_iter().flat_map(|d| children(&d)).filter(|r| r.join(".git").is_dir()));
+        let worktrees_root = self.h("worktrees").canonicalize().unwrap_or_else(|_| self.h("worktrees"));
         let mut seen: HashSet<PathBuf> = HashSet::new();
         for repo in repos {
             let Some(list) = run("git", &["-C", &repo.to_string_lossy(), "worktree", "list", "--porcelain"]) else { continue };
@@ -336,7 +351,8 @@ impl Scanner<'_> {
                         if wt == repo || !seen.insert(wt.clone()) {
                             continue;
                         }
-                        let managed = wt.starts_with(self.h("worktrees")) || wt.components().any(|c| c.as_os_str() == ".claude") && wt.to_string_lossy().contains("/.claude/worktrees/");
+                        // git prints resolved paths (/private/var/… on a Mac), so compare against the resolved home.
+                        let managed = wt.starts_with(&worktrees_root) || wt.components().any(|c| c.as_os_str() == ".claude") && wt.to_string_lossy().contains("/.claude/worktrees/");
                         if !managed || in_use(&wt) || !untouched(&wt, 3) {
                             continue;
                         }
@@ -609,6 +625,27 @@ mod tests {
     }
 
     #[test]
+    fn node_modules_are_found_even_when_a_folder_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let h = home("nm-locked");
+        let stale = h.join("code/stale");
+        fill(&stale.join("node_modules/x"), 64);
+        fs::write(stale.join("package.json"), "{}").unwrap();
+        for entry in [stale.join("package.json"), stale.join("node_modules"), stale.clone(), stale.join("node_modules/x/blob")] {
+            age(&entry, 60);
+        }
+        // Like ~/Music on a Mac: find cannot enter it and exits 1.
+        let locked = h.join("Music");
+        fs::create_dir_all(locked.join("inside")).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let p = Quiet(vec![]);
+        let s = scanner(&p, &h).scan();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&h);
+        assert!(s.junk.iter().any(|j| j.id == "node-modules"), "listed despite the unreadable folder");
+    }
+
+    #[test]
     fn node_modules_in_a_fresh_project_is_kept_and_in_an_old_one_listed() {
         let h = home("nm");
         for name in ["fresh", "stale"] {
@@ -694,7 +731,7 @@ mod tests {
             Fix::Run(prog, args) => {
                 assert_eq!(prog, "git");
                 assert!(args.contains(&"remove".to_string()) && !args.iter().any(|a| a.contains("force") || a == "-f"), "{args:?}");
-                assert_eq!(args.last().unwrap(), &wt.to_string_lossy().to_string());
+                assert_eq!(Path::new(args.last().unwrap()), wt.canonicalize().unwrap());
             }
             other => panic!("{other:?}"),
         }
@@ -743,7 +780,8 @@ mod tests {
     fn a_worktree_a_process_is_working_in_is_never_offered() {
         let h = home("wt-busy");
         let wt = repo_with_worktree(&h, true);
-        let p = InDir(wt.join("sub").to_string_lossy().into_owned());
+        // Given the unresolved path (/var/… rather than /private/var/… on a Mac) on purpose.
+        let p = InDir(wt.to_string_lossy().into_owned());
         let s = Scanner { platform: &p, home: h.clone(), now: SystemTime::now(), opts: Opts { min_bytes: 1024, min_space: 0 }, cleaned_models: HashSet::new() }.agent_leftovers();
         assert!(s.iter().all(|j| !j.title.starts_with("Worktree")), "{s:?}");
         let _ = fs::remove_dir_all(&h);

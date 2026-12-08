@@ -8,10 +8,9 @@ use std::time::Duration;
 pub fn apply(platform: &dyn Platform, fix: &Fix, own_pid: u32, grace: Duration) -> io::Result<()> {
     match fix {
         Fix::Kill(pids) => {
-            let targets = killable(pids, own_pid);
-            terminate(&targets);
+            let targets = terminate(platform, &killable(pids, own_pid));
             std::thread::sleep(grace);
-            escalate(&targets);
+            escalate(platform, &targets);
             Ok(())
         }
         Fix::Quit(app) => platform.quit_app(app),
@@ -40,18 +39,26 @@ fn killable(pids: &[u32], own_pid: u32) -> Vec<u32> {
     pids.iter().copied().filter(|p| *p > 1 && *p != own_pid).collect()
 }
 
-/// Ask nicely. Children first, so a parent cannot respawn them.
-fn terminate(targets: &[u32]) {
-    for pid in targets.iter().rev() {
+/// A process asked to stop, and when it started, so the follow-up can tell it is still the same one.
+type Asked = (u32, u64);
+
+/// Ask nicely. Children first, so a parent cannot respawn them. Processes already gone (or
+/// zombies) are left out.
+fn terminate(platform: &dyn Platform, targets: &[u32]) -> Vec<Asked> {
+    let asked: Vec<Asked> = targets.iter().filter_map(|&pid| Some((pid, platform.start_time(pid)?))).collect();
+    for (pid, _) in asked.iter().rev() {
         unsafe { libc::kill(*pid as libc::pid_t, libc::SIGTERM) };
     }
+    asked
 }
 
-/// Whatever ignored the request gets killed.
-fn escalate(targets: &[u32]) {
-    for pid in targets {
-        if unsafe { libc::kill(*pid as libc::pid_t, 0) } == 0 && !is_zombie(*pid) {
-            unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL) };
+/// Whatever ignored the request gets killed. A process that exited but was not yet collected by
+/// its parent (a zombie) still answers kill(0), and a pid can be reused by a new process during
+/// the grace period: both have no start time or a different one, so neither is touched.
+fn escalate(platform: &dyn Platform, asked: &[Asked]) {
+    for &(pid, started) in asked {
+        if platform.start_time(pid) == Some(started) {
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
         }
     }
 }
@@ -59,12 +66,10 @@ fn escalate(targets: &[u32]) {
 /// Carry out several fixes with one grace period: everything is asked to stop first, then the
 /// stragglers are killed, so freeing 20 leftovers takes 4 seconds, not 80.
 pub fn apply_many(platform: &dyn Platform, fixes: &[&Fix], own_pid: u32, grace: Duration) -> io::Result<()> {
-    let mut asked: Vec<Vec<u32>> = Vec::new();
+    let mut asked: Vec<Vec<Asked>> = Vec::new();
     for f in fixes {
         if let Fix::Kill(pids) = f {
-            let t = killable(pids, own_pid);
-            terminate(&t);
-            asked.push(t);
+            asked.push(terminate(platform, &killable(pids, own_pid)));
         }
     }
     let mut first_error = None;
@@ -78,18 +83,10 @@ pub fn apply_many(platform: &dyn Platform, fixes: &[&Fix], own_pid: u32, grace: 
     if !asked.is_empty() {
         std::thread::sleep(grace);
         for t in &asked {
-            escalate(t);
+            escalate(platform, t);
         }
     }
     first_error.map_or(Ok(()), Err)
-}
-
-/// A process that has exited but is waiting for its parent to collect it still answers kill(0).
-fn is_zombie(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|s| s.get(s.rfind(')')? + 2..)?.chars().next())
-        == Some('Z')
 }
 
 #[cfg(test)]
@@ -148,6 +145,49 @@ mod tests {
         // Pretend the child is the calling tool: it must survive. Pid 1 must be skipped too.
         apply(&Nothing, &Fix::Kill(vec![1, child.id()]), child.id(), Duration::from_millis(50)).unwrap();
         assert!(child.try_wait().unwrap().is_none(), "child must still be running");
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    /// Reports a fixed start time for the first reading of each pid and a different one after.
+    struct Reused(std::sync::Mutex<HashSet<u32>>);
+    impl Platform for Reused {
+        fn name(&self) -> &'static str { "reused" }
+        fn memory(&self) -> io::Result<Memory> { unimplemented!() }
+        fn processes(&self) -> io::Result<Vec<Process>> { Ok(vec![]) }
+        fn listening_ports(&self) -> HashMap<u32, Vec<u16>> { HashMap::new() }
+        fn working_dirs(&self, _: &[u32]) -> HashMap<u32, String> { HashMap::new() }
+        fn service_managed(&self, _: &[Process]) -> HashSet<u32> { HashSet::new() }
+        fn orphan_adopters(&self, _: &[Process]) -> HashSet<u32> { HashSet::new() }
+        fn is_system_process(&self, _: &Process) -> bool { false }
+        fn quit_app(&self, _: &str) -> io::Result<()> { Ok(()) }
+        fn start_time(&self, pid: u32) -> Option<u64> {
+            Some(if self.0.lock().unwrap().insert(pid) { 1 } else { 2 })
+        }
+    }
+
+    #[test]
+    fn a_running_process_has_a_start_time_and_a_zombie_has_none() {
+        let mut child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let pid = child.id();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        // Not waited for yet, so once it exits it stays a zombie.
+        while crate::platform::start_time(pid).is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0, "a zombie still answers kill(0)");
+        assert_eq!(crate::platform::start_time(pid), None);
+        child.wait().unwrap();
+        assert!(crate::platform::start_time(std::process::id()).is_some());
+    }
+
+    #[test]
+    fn a_reused_pid_is_not_sent_sigkill() {
+        let mut child = Command::new("sh").args(["-c", "trap '' TERM; while :; do sleep 1; done"]).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let p = Reused(Default::default());
+        apply(&p, &Fix::Kill(vec![child.id()]), std::process::id(), Duration::from_millis(100)).unwrap();
+        assert!(child.try_wait().unwrap().is_none(), "a different process now: must be left running");
         child.kill().unwrap();
         child.wait().unwrap();
     }
