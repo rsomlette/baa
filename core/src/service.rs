@@ -538,8 +538,15 @@ pub fn run<P: Platform + Copy + Send + Sync + 'static>(platform: P, home: PathBu
         brain.disk = Some(scan);
     }
     let ticker = tx.clone();
+    // If whoever started us dies without closing our stdin (a killed tray can leave the pipe open in
+    // a child it spawned), the parent changes. Quit then, instead of running forever unseen.
+    let parent = unsafe { libc::getppid() };
     std::thread::spawn(move || loop {
         std::thread::sleep(interval);
+        if unsafe { libc::getppid() } != parent {
+            let _ = ticker.send(Msg::Cmd("quit".into()));
+            break;
+        }
         if ticker.send(Msg::Tick).is_err() {
             break;
         }
