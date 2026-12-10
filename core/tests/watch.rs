@@ -152,6 +152,32 @@ fn a_disk_scan_on_request_reports_junk_and_clean_moves_it_to_the_trash() {
 }
 
 #[test]
+fn a_restart_shows_the_last_scan_but_will_not_act_on_it_until_refreshed() {
+    let h = home("cache");
+    let cache = h.join(".gradle/caches");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("blob"), vec![1u8; 210 * 1024 * 1024]).unwrap();
+    {
+        let mut w = Watch::start(&h);
+        w.wait("state", |_| true);
+        w.send("disk-scan");
+        let s = w.wait("state", |s| s["disk"]["scanned"] == true);
+        assert_eq!(s["disk"]["cached"], false);
+        assert!(s["disk"]["scanned_at"].as_f64().is_some() && s["disk"]["last_scan_secs"].as_f64().is_some());
+    }
+    let mut w = Watch::start(&h);
+    let s = w.wait("state", |_| true);
+    assert_eq!(s["disk"]["scanned"], true, "the old list is there at once");
+    assert_eq!(s["disk"]["cached"], true);
+    assert!(s["disk"]["junk"].as_array().unwrap().iter().any(|j| j["id"] == "gradle"));
+    w.send("clean gradle");
+    let toast = w.wait("toast", |_| true);
+    assert!(toast["text"].as_str().unwrap().contains("refreshing"), "{toast}");
+    assert!(cache.exists(), "nothing was touched");
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
 fn quit_ends_the_process() {
     let h = home("quit");
     let mut w = Watch::start(&h);

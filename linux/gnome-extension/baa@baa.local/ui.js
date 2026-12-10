@@ -11,6 +11,7 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 const COLORS = {ok: [0.18, 0.8, 0.44], falling: [0.95, 0.61, 0.07], tight: [0.9, 0.72, 0], critical: [0.91, 0.3, 0.24]};
 const hex = c => '#' + c.map(v => Math.round(v * 255).toString(16).padStart(2, '0')).join('');
 const size = b => b >= 1073741824 ? `${(b / 1073741824).toFixed(1)} GB` : `${Math.floor(b / 1048576)} MB`;
+const ago = secs => secs < 90 ? 'just now' : secs < 5400 ? `${Math.round(secs / 60)} min ago` : secs < 172800 ? `${Math.round(secs / 3600)} h ago` : `${Math.round(secs / 86400)} days ago`;
 const woolFor = free => Math.min(1, Math.max(0, (70 - free) / 60));
 
 function ellipse(cr, x, y, w, h) {
@@ -118,6 +119,7 @@ export default class BaaExtension extends Extension {
 
     disable() {
         this._dead = true;
+        if (this._tickId) GLib.source_remove(this._tickId);
         try { this._send('quit'); } catch (_e) { /* already gone */ }
         this._proc?.force_exit();
         this._proc = null;
@@ -157,6 +159,10 @@ export default class BaaExtension extends Extension {
 
     _render() {
         const st = this._state;
+        if (this._tickId) { GLib.source_remove(this._tickId); this._tickId = 0; }
+        if (st?.disk?.scanning && this._tab === 'disk' && this._button?.menu.isOpen) {
+            this._tickId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, () => { this._tickId = 0; this._render(); return GLib.SOURCE_REMOVE; });
+        }
         this._box.destroy_all_children();
         if (!st) { this._box.add_child(this._text('starting…', 'baa-dim')); return; }
         const tabs = new St.BoxLayout({style_class: 'baa-tabs', x_align: Clutter.ActorAlign.CENTER, style: 'margin-bottom: 10px;'});
@@ -288,8 +294,17 @@ export default class BaaExtension extends Extension {
 
         const busy = new Set(st.busy);
         const junk = d.junk.filter(j => !j.review), review = d.junk.filter(j => j.review);
-        if (!d.scanned) this._box.add_child(this._text('checking…', 'baa-dim', {style: 'margin-top: 12px;'}));
-        else if (!junk.length && !review.length) this._box.add_child(this._text('✨ nothing to clean up', 'baa-title', {style: 'margin-top: 12px;'}));
+        this._scanStatus(d);
+        if (!d.scanned) {
+            // Nothing to show yet: say what is happening instead of an empty tab.
+            const box = new St.BoxLayout({vertical: true, x_align: Clutter.ActorAlign.CENTER, style: 'margin-top: 16px; margin-bottom: 8px;'});
+            box.add_child(this._text(d.scanning ? '🔍 scanning your disk…' : '🔍 starting the first scan…', 'baa-title', {x_align: Clutter.ActorAlign.CENTER}));
+            const secs = d.scan_started ? Math.max(0, Math.round(Date.now() / 1000 - d.scan_started)) : 0;
+            const usual = d.last_scan_secs ? `last time it took ${Math.round(d.last_scan_secs)} s` : 'the first one usually takes under a minute';
+            box.add_child(this._text(d.scanning ? `${secs} s so far · ${usual}` : 'it begins a few seconds after Baa starts', 'baa-dim', {x_align: Clutter.ActorAlign.CENTER}));
+            box.add_child(this._text('looking for caches, old builds and what agents left behind', 'baa-tiny', {x_align: Clutter.ActorAlign.CENTER}));
+            this._box.add_child(box);
+        } else if (!junk.length && !review.length) this._box.add_child(this._text('✨ nothing to clean up', 'baa-title', {style: 'margin-top: 12px;'}));
         if (junk.length) {
             const sec = new St.BoxLayout({style: 'margin-top: 12px;'});
             sec.add_child(this._text('DEV JUNK', 'baa-section', {x_expand: true}));
@@ -334,6 +349,23 @@ export default class BaaExtension extends Extension {
         }
     }
 
+    // One line under the header: how fresh the list is, or that a refresh is running.
+    _scanStatus(d) {
+        if (!d.scanned) return;
+        const secs = d.scanned_at ? Math.max(0, Date.now() / 1000 - d.scanned_at) : 0;
+        const row = new St.BoxLayout({style: 'margin-top: 6px; spacing: 8px;'});
+        if (d.scanning) {
+            const running = d.scan_started ? Math.max(0, Math.round(Date.now() / 1000 - d.scan_started)) : 0;
+            row.add_child(this._text(`↻ refreshing… ${running} s${d.cached ? ' · this list is from ' + ago(secs) + ', buttons wait for the new one' : ''}`, 'baa-tiny', {x_expand: true}));
+        } else {
+            row.add_child(this._text(`scanned ${ago(secs)}`, 'baa-tiny', {x_expand: true}));
+            const again = new St.Button({label: '↻ Rescan', style_class: 'baa-tiny', can_focus: true});
+            again.connect('clicked', () => this._send('disk-scan'));
+            row.add_child(again);
+        }
+        this._box.add_child(row);
+    }
+
     _junkRow(j, busy) {
         const row = new St.BoxLayout({style: 'spacing: 10px; margin-top: 6px;'});
         row.add_child(this._text(j.icon, 'baa-title'));
@@ -345,7 +377,7 @@ export default class BaaExtension extends Extension {
         row.add_child(text);
         const trashes = j.fix && typeof j.fix === 'object' && 'trash' in j.fix;
         const verb = trashes ? 'Trash' : j.review ? 'Remove' : 'Clear';
-        const working = busy.has(j.id), blocked = !!j.blocked_by;
+        const working = busy.has(j.id), blocked = !!j.blocked_by || this._state?.disk?.cached;
         const btn = new St.Button({label: working ? 'Working…' : `${verb} ${size(j.bytes)}`, style_class: 'baa-small-btn', reactive: !working && !blocked, can_focus: true, y_align: Clutter.ActorAlign.CENTER});
         if (working || blocked) btn.add_style_pseudo_class('disabled');
         btn.connect('clicked', () => this._send(`clean ${j.id}`));

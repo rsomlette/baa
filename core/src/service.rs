@@ -59,6 +59,25 @@ fn save(home: &Path, s: &Saved) {
     let _ = std::fs::write(path, serde_json::to_string_pretty(s).unwrap_or_default());
 }
 
+fn scan_cache_path(home: &Path) -> PathBuf {
+    home.join(".config/baa/disk-scan.json")
+}
+
+/// The last finished disk scan, so a restart shows something at once. It is only for display:
+/// nothing in it can be acted on until a fresh scan replaces it.
+fn load_scan_cache(home: &Path) -> Option<(f64, DiskScan)> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(scan_cache_path(home)).ok()?).ok()?;
+    Some((v["scanned_at"].as_f64()?, serde_json::from_value(v["scan"].clone()).ok()?))
+}
+
+fn save_scan_cache(home: &Path, at: f64, scan: &DiskScan) {
+    let path = scan_cache_path(home);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, json!({"scanned_at": at, "scan": scan}).to_string());
+}
+
 fn today() -> String {
     crate::trash::local_timestamp().chars().take(10).collect()
 }
@@ -96,6 +115,10 @@ struct Brain<P: Platform + Copy + Send + Sync + 'static> {
     disk: Option<DiskScan>,
     disk_scanning: bool,
     scan_started: f64,
+    scanned_at: Option<f64>,
+    scan_secs: Option<f64>,
+    /// The list on screen came from the last run's cache and has not been refreshed yet.
+    cached: bool,
     /// Items cleaned since the last scan began, and when. They stay out of the list even if a scan
     /// that started before the clean finishes afterwards.
     cleaned: Vec<(String, f64)>,
@@ -184,7 +207,8 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
         }
         // The first disk scan waits 20 s so start-up stays light; after that, every 6 hours.
         let due = match self.last_disk_scan {
-            None => now - self.started > 20.0,
+            // With nothing to show, scan right away; with last time's list on screen, let start-up settle first.
+            None => now - self.started > if self.disk.is_none() { 3.0 } else { 20.0 },
             Some(t) => now - t > 6.0 * 3600.0,
         };
         if due {
@@ -259,7 +283,9 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
         let apps: Vec<Value> = self.scan.apps.iter().map(|a: &AppUsage| json!({"name": a.name, "bytes": a.bytes, "what": brain::what_is(&a.name)})).collect();
         let disk = json!({
             "path": self.home.display().to_string(), "total_bytes": self.disk_total, "free_bytes": self.disk_free,
-            "scanned": self.disk.is_some(), "scanning": self.disk_scanning,
+            "scanned": self.disk.is_some(), "scanning": self.disk_scanning, "cached": self.cached,
+            "scan_started": if self.disk_scanning { Some(self.scan_started) } else { None }, "scanned_at": self.scanned_at,
+            "last_scan_secs": self.scan_secs,
             "junk": self.disk.as_ref().map(|d| d.junk.clone()).unwrap_or_default(),
             "reclaimable_bytes": self.disk.as_ref().map(|d| d.reclaimable_bytes).unwrap_or(0.0),
             "low": self.disk_total > 0.0 && self.disk_free < (self.disk_total * 0.1).max(15e9),
@@ -378,6 +404,9 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
         if self.busy.contains(&id) {
             return Ok(());
         }
+        if self.cached {
+            return self.toast("Still refreshing the list · try again in a moment".into());
+        }
         let Some(junk) = self.disk.as_ref().and_then(|d| d.junk.iter().find(|j| j.id == id)).cloned() else { return Ok(()) };
         self.busy.insert(id.clone());
         let (tx, platform, home) = (self.tx.clone(), self.platform, self.home.clone());
@@ -462,6 +491,10 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
                 if let Some(n) = self.policy.disk_low(now_secs(), self.disk_free, self.disk_total, &scan.junk) {
                     self.notify(n)?;
                 }
+                self.scan_secs = Some(now_secs() - self.scan_started);
+                self.scanned_at = Some(now_secs());
+                self.cached = false;
+                save_scan_cache(&self.home, now_secs(), &scan);
                 self.disk = Some(scan);
                 self.state()?;
             }
@@ -496,9 +529,14 @@ pub fn run<P: Platform + Copy + Send + Sync + 'static>(platform: P, home: PathBu
     let mut brain = Brain {
         platform, home, tx: tx.clone(), engine: Engine::new(), policy, saved, history: vec![], spark: vec![],
         scan: Scan { apps: vec![], findings: vec![], freeable_bytes: 0.0 }, per_min: 0.0, minutes_to_red: None, memory: None,
-        disk_free: 0.0, disk_total: 0.0, gpus: Vec::new(), disk: None, disk_scanning: false, scan_started: 0.0, cleaned: Vec::new(), last_disk_scan: None, started: now_secs(),
+        disk_free: 0.0, disk_total: 0.0, gpus: Vec::new(), disk: None, disk_scanning: false, scan_started: 0.0, scanned_at: None, scan_secs: None, cached: false, cleaned: Vec::new(), last_disk_scan: None, started: now_secs(),
         space: None, verdicts: None, measuring: false, asking: false, ai_error: None, busy: HashSet::new(), out: io::stdout(),
     };
+    if let Some((at, scan)) = load_scan_cache(&brain.home) {
+        brain.scanned_at = Some(at);
+        brain.cached = true;
+        brain.disk = Some(scan);
+    }
     let ticker = tx.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(interval);

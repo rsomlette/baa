@@ -1,6 +1,7 @@
 """The Baa window: the Mac app's Memory and Disk tabs, drawn with GTK from the core's state.
 Nothing here decides anything. It shows what `baa-core watch` sends and forwards button presses."""
 import math
+import time
 import gi
 gi.require_version('Gtk', '3.0')
 from gi.repository import Gtk, GLib, Gdk, Pango  # noqa: E402
@@ -13,6 +14,16 @@ def size(nbytes):
     if nbytes >= 1073741824:
         return f'{nbytes / 1073741824:.1f} GB'
     return f'{int(nbytes / 1048576)} MB'
+
+
+def ago(secs):
+    if secs < 90:
+        return 'just now'
+    if secs < 5400:
+        return f'{round(secs / 60)} min ago'
+    if secs < 172800:
+        return f'{round(secs / 3600)} h ago'
+    return f'{round(secs / 86400)} days ago'
 
 
 def esc(text):
@@ -375,6 +386,8 @@ class BaaWindow(Gtk.Window):
             self._fill(self.memory_box, self._memory)
             self._fill(self.disk_box, self._disk)
             self._fill(self.gpu_box, self._gpu_tab)
+            if state['disk'].get('scanning') and not getattr(self, '_tick', None):
+                self._tick = GLib.timeout_add_seconds(1, self._scan_tick)
             gpu_page = self.gpu_box.get_parent().get_parent() if self.gpu_box.get_parent() else None
             if gpu_page:
                 gpu_page.set_visible(bool(state.get('gpus')))
@@ -389,6 +402,12 @@ class BaaWindow(Gtk.Window):
                 child.destroy()
         builder(box)
         box.show_all()
+
+    def _scan_tick(self):
+        self._tick = None
+        if self.state and self.state['disk'].get('scanning') and self.get_visible():
+            self.refresh()
+        return False
 
     def refresh(self):
         if self.state:
@@ -540,8 +559,16 @@ class BaaWindow(Gtk.Window):
         busy = set(st['busy'])
         junk = [j for j in d['junk'] if not j['review']]
         review = [j for j in d['junk'] if j['review']]
+        self._scan_status(box, d)
         if not d['scanned']:
-            box.pack_start(label('checking…', xalign=0.5, dim=True), False, False, 8)
+            # Nothing to show yet: say what is happening instead of an empty tab.
+            running = max(0, round(time.time() - d['scan_started'])) if d.get('scan_started') else 0
+            usual = (f'last time it took {round(d["last_scan_secs"])} s' if d.get('last_scan_secs')
+                     else 'the first one usually takes under a minute')
+            box.pack_start(label('🔍 scanning your disk…' if d['scanning'] else '🔍 starting the first scan…', bold=True, xalign=0.5), False, False, 8)
+            box.pack_start(label(f'{running} s so far · {usual}' if d['scanning'] else 'it begins a few seconds after Baa starts',
+                                 small=True, dim=True, xalign=0.5), False, False, 0)
+            box.pack_start(label('looking for caches, old builds and what agents left behind', small=True, dim=True, xalign=0.5), False, False, 0)
         elif not junk and not review:
             box.pack_start(label('✨ nothing to clean up', bold=True, xalign=0.5), False, False, 4)
             box.pack_start(label('no old builds or package caches piling up', small=True, dim=True, xalign=0.5), False, False, 0)
@@ -562,6 +589,24 @@ class BaaWindow(Gtk.Window):
                 box.pack_start(label(f'+{len(review) - 12} more · run baa-core disk', small=True, dim=True), False, False, 0)
         self._space(box)
 
+    def _scan_status(self, box, d):
+        """One line under the header: how fresh the list is, or that a refresh is running."""
+        if not d['scanned']:
+            return
+        secs = max(0, time.time() - d['scanned_at']) if d.get('scanned_at') else 0
+        row = Gtk.Box(spacing=8)
+        if d['scanning']:
+            running = max(0, round(time.time() - d['scan_started'])) if d.get('scan_started') else 0
+            note = f' · this list is from {ago(secs)}, buttons wait for the new one' if d.get('cached') else ''
+            row.pack_start(label(f'↻ refreshing… {running} s{note}', small=True, dim=True), True, True, 0)
+        else:
+            row.pack_start(label(f'scanned {ago(secs)}', small=True, dim=True), True, True, 0)
+            again = Gtk.Button(label='↻ Rescan')
+            again.set_relief(Gtk.ReliefStyle.NONE)
+            again.connect('clicked', lambda _b: self.client.send('disk-scan'))
+            row.pack_end(again, False, False, 0)
+        box.pack_start(row, False, False, 0)
+
     def _junk_row(self, j, busy):
         row = Gtk.Box(spacing=8)
         row.pack_start(label(j['icon']), False, False, 0)
@@ -575,7 +620,7 @@ class BaaWindow(Gtk.Window):
         trashes = j['fix'].get('trash') is not None if isinstance(j['fix'], dict) else False
         verb = 'Trash' if trashes else ('Remove' if j['review'] else 'Clear')
         button = Gtk.Button(label=('Working…' if j['id'] in busy else f'{verb} {size(j["bytes"])}'))
-        button.set_sensitive(j['id'] not in busy and not j['blocked_by'])
+        button.set_sensitive(j['id'] not in busy and not j['blocked_by'] and not self.state['disk'].get('cached'))
         button.set_tooltip_text(self._fix_text(j['fix']))
         button.connect('clicked', lambda _b, i=j['id']: self.client.send(f'clean {i}'))
         row.pack_end(button, False, False, 0)

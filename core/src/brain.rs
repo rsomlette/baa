@@ -444,7 +444,7 @@ mod tests {
 
     fn junk(id: &str, bytes: f64, pingable: bool, blocked: bool) -> Junk {
         Junk { id: id.into(), icon: "".into(), title: id.into(), detail: "d".into(), bytes, fix: Fix::Trash(vec![]),
-            blocked_by: blocked.then(|| "quit Xcode first".to_string()), pingable, review: false }
+            blocked_by: blocked.then(|| "quit Xcode first".to_string()), pingable, review: false, idle_days: None }
     }
 
     #[test]

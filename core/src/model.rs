@@ -1,5 +1,5 @@
 //! Data shared by every platform and every UI. This is the JSON contract.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Memory {
@@ -96,7 +96,7 @@ pub enum Kind {
     Hot,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Fix {
     /// Stop these processes (SIGTERM, then SIGKILL if they linger).
@@ -137,7 +137,7 @@ pub struct Scan {
 
 /// Something on disk that can be cleared. Only rebuildable dev junk and agent leftovers, never
 /// the user's own files.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Junk {
     /// Stable between scans, e.g. `gradle`, or `leftover-1a2b3c4d` for a single item.
     pub id: String,
@@ -152,9 +152,11 @@ pub struct Junk {
     pub pingable: bool,
     /// Needs a look before it goes: never part of `clean all`, never offered by an alert.
     pub review: bool,
+    /// For review items: whole days since anything inside last changed. Oldest are listed first.
+    pub idle_days: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiskScan {
     /// Largest first.
     pub junk: Vec<Junk>,

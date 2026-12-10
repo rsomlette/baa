@@ -73,6 +73,49 @@ fn untouched(dir: &Path, days: u64) -> bool {
     run("find", &[&dir.to_string_lossy(), "-mtime", &format!("-{days}"), "-print", "-quit"]).map(|o| o.trim().is_empty()).unwrap_or(false)
 }
 
+/// Newest modification time of anything inside `dir`, not counting git's own bookkeeping.
+fn newest_mtime(dir: &Path) -> Option<SystemTime> {
+    let mut newest: Option<SystemTime> = None;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            if e.file_name() == ".git" {
+                continue;
+            }
+            let Ok(meta) = e.path().symlink_metadata() else { continue };
+            if let Ok(t) = meta.modified() {
+                newest = Some(newest.map_or(t, |n| n.max(t)));
+            }
+            if meta.is_dir() {
+                stack.push(e.path());
+            }
+        }
+    }
+    newest
+}
+
+/// Whole days since `dir` last changed, as far as it can be told.
+fn idle_days(dir: &Path, now: SystemTime) -> Option<u64> {
+    let newest = newest_mtime(dir).or_else(|| dir.symlink_metadata().ok()?.modified().ok())?;
+    Some(now.duration_since(newest).unwrap_or(Duration::ZERO).as_secs() / DAY)
+}
+
+/// Days since the item itself (not its contents) last changed.
+fn now_idle(p: &Path, now: SystemTime) -> u64 {
+    now.duration_since(modified(p)).unwrap_or(Duration::ZERO).as_secs() / DAY
+}
+
+/// "12 days", "9 weeks", "5 months": exact enough to tell two stale folders apart.
+fn span(days: u64) -> String {
+    match days {
+        0..=1 => format!("{days} day"),
+        2..=59 => format!("{days} days"),
+        60..=729 => format!("{} months", days / 30),
+        _ => format!("{} years", days / 365),
+    }
+}
+
 /// "2.3GB (45%)" -> bytes, as `docker system df` prints it.
 pub fn parse_size(s: &str) -> f64 {
     let t = s.split(' ').next().unwrap_or("");
@@ -129,7 +172,16 @@ impl Scanner<'_> {
         let mut out: Vec<Junk> = Vec::new();
         out.extend(self.dev_junk());
         out.extend(self.agent_leftovers());
-        out.sort_by(|a, b| b.bytes.partial_cmp(&a.bytes).unwrap_or(std::cmp::Ordering::Equal));
+        // Dev junk biggest first. Review items oldest first, so the ones most likely forgotten lead.
+        out.sort_by(|a, b| {
+            a.review.cmp(&b.review).then_with(|| {
+                if a.review {
+                    b.idle_days.cmp(&a.idle_days).then(b.bytes.partial_cmp(&a.bytes).unwrap_or(std::cmp::Ordering::Equal))
+                } else {
+                    b.bytes.partial_cmp(&a.bytes).unwrap_or(std::cmp::Ordering::Equal)
+                }
+            })
+        });
         let reclaimable = out.iter().filter(|j| !j.review && j.blocked_by.is_none()).map(|j| j.bytes).sum();
         DiskScan { junk: out, reclaimable_bytes: reclaimable }
     }
@@ -150,7 +202,7 @@ impl Scanner<'_> {
             fix: Fix::Trash(paths.iter().map(|p| p.to_string_lossy().into_owned()).collect()),
             blocked_by: blocked.map(String::from),
             pingable: true,
-            review: false,
+            review: false, idle_days: None,
         });
     }
 
@@ -216,7 +268,7 @@ impl Scanner<'_> {
                         id: "docker".into(), icon: "🐳".into(), title: "Docker leftovers".into(),
                         detail: "stopped containers, unused images, build cache".into(), bytes,
                         fix: Fix::Run(cli, vec!["system".into(), "prune".into(), "-f".into()]),
-                        blocked_by: None, pingable: true, review: false,
+                        blocked_by: None, pingable: true, review: false, idle_days: None,
                     });
                 }
             }
@@ -232,7 +284,7 @@ impl Scanner<'_> {
                     id: "flatpak-unused".into(), icon: "📦".into(), title: "Unused Flatpak runtimes".into(),
                     detail: format!("{unused} runtimes no app needs · reinstalled automatically if one does"), bytes: 0.0,
                     fix: Fix::Run("flatpak".into(), vec!["uninstall".into(), "--unused".into(), "-y".into()]),
-                    blocked_by: None, pingable: false, review: false,
+                    blocked_by: None, pingable: false, review: false, idle_days: None,
                 });
             }
         }
@@ -305,7 +357,7 @@ impl Scanner<'_> {
                         detail: format!("{} · keeps your newest one", versions.join(", ")), bytes,
                         // One shell line, so every stale runtime is deleted by a single fix.
                         fix: Fix::Run("/bin/sh".into(), vec!["-c".into(), stale.iter().map(|s| format!("/usr/bin/xcrun simctl runtime delete '{}'", s.0.replace('\'', ""))).collect::<Vec<_>>().join(" ; ")]),
-                        blocked_by: blocked.map(String::from), pingable: true, review: false,
+                        blocked_by: blocked.map(String::from), pingable: true, review: false, idle_days: None,
                     });
                 }
             }
@@ -367,13 +419,14 @@ impl Scanner<'_> {
                             continue;
                         }
                         let name = repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let idle = idle_days(&wt, self.now).unwrap_or(3);
                         out.push(Junk {
                             id: format!("leftover-{}", hash(&w)), icon: "🌿".into(), title: format!("Worktree of {name}"),
-                            detail: format!("{} · {} · clean and pushed, untouched 3+ days",
+                            detail: format!("{} idle · {} · {} · clean and pushed", span(idle),
                                 wt.file_name().unwrap().to_string_lossy(), if branch.is_empty() { "detached".to_string() } else { branch.clone() }),
                             bytes: bytes as f64,
                             fix: Fix::Run("git".into(), vec!["-C".into(), repo.to_string_lossy().into_owned(), "worktree".into(), "remove".into(), w]),
-                            blocked_by: None, pingable: false, review: true,
+                            blocked_by: None, pingable: false, review: true, idle_days: Some(idle),
                         });
                     }
                 }
@@ -395,10 +448,11 @@ impl Scanner<'_> {
                 if bytes < self.opts.min_bytes / 10 {
                     continue;
                 }
+                let idle = idle_days(&p, self.now).unwrap_or(2);
                 out.push(Junk {
                     id: format!("leftover-{}", hash(&p.to_string_lossy())), icon: "🗂".into(), title: format!("Agent scratch folder {name}"),
-                    detail: "in /tmp · untouched 2+ days".into(), bytes: bytes as f64,
-                    fix: Fix::Trash(vec![p.to_string_lossy().into_owned()]), blocked_by: None, pingable: false, review: true,
+                    detail: format!("in /tmp · {} idle", span(idle)), bytes: bytes as f64,
+                    fix: Fix::Trash(vec![p.to_string_lossy().into_owned()]), blocked_by: None, pingable: false, review: true, idle_days: Some(idle),
                 });
             }
         }
@@ -410,7 +464,7 @@ impl Scanner<'_> {
             out.push(Junk {
                 id: "leftover-shell-snapshots".into(), icon: "🐚".into(), title: "Old Claude shell snapshots".into(),
                 detail: format!("{} files in ~/.claude, older than a week", snaps.len()), bytes: bytes as f64,
-                fix: Fix::Trash(snaps.iter().map(|p| p.to_string_lossy().into_owned()).collect()), blocked_by: None, pingable: false, review: true,
+                fix: Fix::Trash(snaps.iter().map(|p| p.to_string_lossy().into_owned()).collect()), blocked_by: None, pingable: false, review: true, idle_days: None,
             });
         }
 
@@ -428,10 +482,11 @@ impl Scanner<'_> {
                 continue;
             }
             let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            let idle = now_idle(&p, self.now);
             out.push(Junk {
                 id: format!("leftover-{}", hash(&p.to_string_lossy())), icon: "⬇️".into(), title: format!("Big item in Downloads: {name}"),
-                detail: "not touched for 14+ days · check it before it goes".into(), bytes: bytes as f64,
-                fix: Fix::Trash(vec![p.to_string_lossy().into_owned()]), blocked_by: None, pingable: false, review: true,
+                detail: format!("{} since you touched it · check it before it goes", span(idle)), bytes: bytes as f64,
+                fix: Fix::Trash(vec![p.to_string_lossy().into_owned()]), blocked_by: None, pingable: false, review: true, idle_days: Some(idle),
             });
         }
         out
@@ -793,7 +848,7 @@ mod tests {
         let model = h.join(".cache/huggingface/hub/models--a--b");
         fill(&model, 8);
         let junk = Junk { id: "hf".into(), icon: "".into(), title: "hf".into(), detail: "".into(), bytes: 0.0,
-            fix: Fix::Trash(vec![model.to_string_lossy().into_owned(), h.join("already-gone").to_string_lossy().into_owned()]), blocked_by: None, pingable: false, review: false };
+            fix: Fix::Trash(vec![model.to_string_lossy().into_owned(), h.join("already-gone").to_string_lossy().into_owned()]), blocked_by: None, pingable: false, review: false, idle_days: None };
         clean(&Quiet(vec![]), &h, &junk).unwrap();
         assert!(!model.exists());
         assert!(load_cleaned(&h).contains("models--a--b"));
@@ -812,7 +867,7 @@ mod tests {
         let dir = h.join("x");
         fill(&dir, 1);
         let junk = Junk { id: "xcode-build".into(), icon: "".into(), title: "Xcode build files".into(), detail: "".into(), bytes: 0.0,
-            fix: Fix::Trash(vec![dir.to_string_lossy().into_owned()]), blocked_by: Some("quit Xcode first".into()), pingable: true, review: false };
+            fix: Fix::Trash(vec![dir.to_string_lossy().into_owned()]), blocked_by: Some("quit Xcode first".into()), pingable: true, review: false, idle_days: None };
         assert!(clean(&Quiet(vec![]), &h, &junk).is_err());
         assert!(dir.exists());
         let _ = fs::remove_dir_all(&h);
