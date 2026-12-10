@@ -450,6 +450,27 @@ class BaaWindow(Gtk.Window):
             row.pack_end(label(f'{app["bytes"] / 1073741824:.1f} GB', small=True, dim=True, wrap=False, xalign=1.0), False, False, 0)
             box.pack_start(row, False, False, 0)
 
+        for gpu in st.get('gpus') or []:
+            self._gpu(box, gpu)
+
+    def _gpu(self, box, gpu):
+        free_pct = 100 * gpu['free_bytes'] / gpu['total_bytes'] if gpu['total_bytes'] else 100
+        box.pack_start(section('GPU', f'{free_pct:.0f}% VRAM free'), False, False, 0)
+        row = Gtk.Box(spacing=8)
+        row.pack_start(label(gpu['name'], wrap=False), True, True, 0)
+        row.pack_end(label(f'{size(gpu["free_bytes"])} free of {size(gpu["total_bytes"])} · {gpu["utilization"]}% busy', small=True, dim=True, wrap=False), False, False, 0)
+        box.pack_start(row, False, False, 0)
+        bar = Gtk.ProgressBar()
+        bar.get_style_context().add_class('critical' if free_pct < self.state['settings']['crit'] else
+                                          'tight' if free_pct < self.state['settings']['warn'] else 'ok')
+        bar.set_fraction(1 - free_pct / 100)
+        box.pack_start(bar, False, False, 0)
+        for proc in gpu['processes'][:5]:
+            line = Gtk.Box(spacing=8)
+            line.pack_start(label(proc['name'], small=True, wrap=False), True, True, 0)
+            line.pack_end(label(size(proc['used_bytes']), small=True, dim=True, wrap=False), False, False, 0)
+            box.pack_start(line, False, False, 0)
+
     def _shear_card(self):
         st = self.state
         card = Gtk.Box(spacing=8)

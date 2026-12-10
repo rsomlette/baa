@@ -46,6 +46,10 @@ pub trait Platform: Send + Sync {
     fn is_system_process(&self, p: &Process) -> bool;
     /// Ask a desktop app to quit. Not available everywhere.
     fn quit_app(&self, name: &str) -> io::Result<()>;
+    /// Discrete GPU memory, when the OS has a way to read it.
+    fn gpus(&self) -> Vec<crate::gpu::Gpu> {
+        Vec::new()
+    }
     /// When `pid` started, in an OS-specific unit; None once it has exited, even while it waits
     /// as a zombie for its parent. Comparing two readings tells "still the same running process"
     /// apart from "gone" and from "the pid now belongs to someone else".

@@ -190,6 +190,7 @@ pub struct Policy {
     last_ping: Option<(f64, bool)>,
     trend_ping: Option<f64>,
     disk_ping: Option<f64>,
+    gpu_pings: HashMap<String, (u8, f64)>,
     pub ghost_pings: HashMap<String, f64>,
 }
 
@@ -249,6 +250,26 @@ impl Policy {
         })
     }
 
+    /// VRAM running low: told when the level changes, then at most every 15 minutes while it stays low.
+    pub fn gpu_low(&mut self, now: f64, g: &crate::gpu::Gpu, warn: i32, crit: i32) -> Option<Notice> {
+        let pct = g.free_percent();
+        let level: u8 = if pct < crit as f64 { 2 } else if pct < warn as f64 { 1 } else { 0 };
+        let (prev, last) = self.gpu_pings.get(&g.uuid).copied().unwrap_or((0, f64::NEG_INFINITY));
+        let fire = level > 0 && (level != prev || now - last > 900.0);
+        self.gpu_pings.insert(g.uuid.clone(), (level, if fire { now } else { last }));
+        if !fire {
+            return None;
+        }
+        let biggest = g.processes.iter().take(3).map(|p| format!("{} {}", p.name, size(p.used_bytes as f64))).collect::<Vec<_>>().join(", ");
+        Some(Notice {
+            title: "GPU memory running low".into(),
+            subtitle: String::new(),
+            body: format!("{}: {:.0}% VRAM free ({}).{}", g.name, pct, size(g.free_bytes as f64), if biggest.is_empty() { String::new() } else { format!(" Biggest: {biggest}.") }),
+            button: None,
+            action: None,
+        })
+    }
+
     /// Under 10% or 15 GB free: one ping every 12 hours, with the biggest safe cleanup on it.
     pub fn disk_low(&mut self, now: f64, free: f64, total: f64, junk: &[Junk]) -> Option<Notice> {
         if total <= 0.0 || free >= (total * 0.1).max(15e9) || self.disk_ping.map(|t| now - t <= 12.0 * 3600.0).unwrap_or(false) {
@@ -283,6 +304,17 @@ mod tests {
     /// One sample every 10 s.
     fn series(values: &[i32]) -> Vec<(f64, i32)> {
         values.iter().enumerate().map(|(i, v)| (i as f64 * 10.0, *v)).collect()
+    }
+
+    #[test]
+    fn gpu_warns_on_change_then_every_quarter_hour() {
+        let mut p = Policy::default();
+        let g = |free: u64| crate::gpu::Gpu { uuid: "u".into(), name: "RTX".into(), total_bytes: 1000u64 << 20, free_bytes: free << 20, utilization: 0, processes: vec![] };
+        assert!(p.gpu_low(0.0, &g(500), 15, 8).is_none(), "plenty free");
+        assert!(p.gpu_low(10.0, &g(100), 15, 8).is_some(), "10% free is low");
+        assert!(p.gpu_low(20.0, &g(100), 15, 8).is_none(), "same level, too soon");
+        assert!(p.gpu_low(30.0, &g(50), 15, 8).is_some(), "worse level speaks up");
+        assert!(p.gpu_low(1000.0, &g(50), 15, 8).is_some(), "still low after 15 minutes");
     }
 
     #[test]

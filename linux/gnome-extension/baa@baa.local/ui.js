@@ -1,0 +1,355 @@
+// Baa popover for GNOME Shell. Draws what `baa-core watch` sends; decides nothing.
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+import St from 'gi://St';
+import Clutter from 'gi://Clutter';
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+
+const COLORS = {ok: [0.18, 0.8, 0.44], falling: [0.95, 0.61, 0.07], tight: [0.9, 0.72, 0], critical: [0.91, 0.3, 0.24]};
+const hex = c => '#' + c.map(v => Math.round(v * 255).toString(16).padStart(2, '0')).join('');
+const size = b => b >= 1073741824 ? `${(b / 1073741824).toFixed(1)} GB` : `${Math.floor(b / 1048576)} MB`;
+const woolFor = free => Math.min(1, Math.max(0, (70 - free) / 60));
+
+function ellipse(cr, x, y, w, h) {
+    cr.save();
+    cr.translate(x + w / 2, y + h / 2);
+    cr.scale(w / 2, h / 2);
+    cr.newSubPath();
+    cr.arc(0, 0, 1, 0, 2 * Math.PI);
+    cr.restore();
+}
+
+function drawSheep(area, wool) {
+    const [width, height] = area.get_surface_size();
+    const cr = area.get_context();
+    const ink = 0.78;   // the shell panel is dark
+    const k = Math.min(width / 100, height / 80);
+    cr.translate((width - 100 * k) / 2, (height - 80 * k) / 2);
+    cr.scale(k, k);
+    const cx = 58, cy = 40, rx = 18 + 11 * wool, ry = 12 + 6 * wool, pr = 6 + 4 * wool;
+    cr.setSourceRGB(ink, ink, ink);
+    for (const x of [cx - rx * 0.6, cx - rx * 0.25, cx + rx * 0.25, cx + rx * 0.6]) {
+        const top = cy + ry - 4, half = 2.6;
+        cr.newSubPath();
+        cr.arc(x, top + half, half, Math.PI, 0);
+        cr.arc(x, 78 - half, half, 0, Math.PI);
+        cr.closePath();
+        cr.fill();
+    }
+    ellipse(cr, cx - rx, cy - ry, rx * 2, ry * 2);
+    for (let i = 0; i < 14; i++) {
+        const t = i / 14 * 2 * Math.PI;
+        ellipse(cr, cx + Math.cos(t) * rx - pr, cy + Math.sin(t) * ry - pr, pr * 2, pr * 2);
+    }
+    cr.setSourceRGB(1, 1, 1);
+    cr.fill();
+    const hx = cx - rx - pr * 0.55, hy = cy - 4;
+    cr.setSourceRGB(0.25, 0.25, 0.25);
+    ellipse(cr, hx + 4, hy - 9, 11, 6); cr.fill();
+    ellipse(cr, hx - 9, hy - 11, 18, 22); cr.fill();
+    cr.setSourceRGB(1, 1, 1);
+    ellipse(cr, hx - 5.5, hy - 4, 4, 4); cr.fill();
+    cr.$dispose();
+}
+
+function drawSpark(area, free, color, minutesToRed) {
+    const [width, height] = area.get_surface_size();
+    const cr = area.get_context();
+    const used = free.slice(-180).map(v => 100 - v);
+    if (used.length > 1) {
+        const lo = Math.max(0, Math.min(...used) - 10);
+        const span = Math.max(used.length, 30), ahead = minutesToRed ? Math.min(60, minutesToRed * 6) : 0;
+        const x = i => width * i / (span + ahead), y = v => height - height * (v - lo) / (100 - lo);
+        cr.setSourceRGBA(0.91, 0.3, 0.24, 0.35);
+        cr.setLineWidth(1);
+        cr.setDash([2, 3], 0);
+        cr.moveTo(0, y(85)); cr.lineTo(width, y(85)); cr.stroke();
+        cr.setDash([], 0);
+        const start = span - used.length;
+        cr.setSourceRGBA(color[0], color[1], color[2], 1);
+        cr.setLineWidth(1.6);
+        used.forEach((v, i) => i ? cr.lineTo(x(start + i), y(v)) : cr.moveTo(x(start + i), y(v)));
+        cr.stroke();
+        if (ahead) {
+            cr.setSourceRGB(0.91, 0.3, 0.24);
+            cr.setDash([3, 3], 0);
+            cr.moveTo(x(span - 1), y(used[used.length - 1])); cr.lineTo(width, y(85)); cr.stroke();
+        }
+    }
+    cr.$dispose();
+}
+
+function findCore() {
+    const candidates = [GLib.getenv('BAA_CORE'),
+        GLib.build_filenamev([GLib.get_home_dir(), 'Documents/baa/core/target/release/baa-core']),
+        GLib.find_program_in_path('baa-core')];
+    return candidates.find(p => p && GLib.file_test(p, GLib.FileTest.IS_EXECUTABLE)) ?? null;
+}
+
+export default class BaaExtension extends Extension {
+    enable() {
+        this._state = null;
+        this._tab = 'memory';
+        this._button = new PanelMenu.Button(0.5, 'Baa', false);
+        this._label = new St.Label({text: '🐏', y_align: Clutter.ActorAlign.CENTER});
+        this._button.add_child(this._label);
+
+        const item = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        this._box = new St.BoxLayout({vertical: true, style_class: 'baa-popover', x_expand: true});
+        item.add_child(this._box);
+        this._button.menu.addMenuItem(item);
+        this._button.menu.connect('open-state-changed', (_m, open) => open && this._render());
+        Main.panel.addToStatusArea('baa', this._button);
+
+        const core = findCore();
+        if (!core) {
+            this._box.add_child(new St.Label({text: 'baa-core is not built. Run: cd core && cargo build --release'}));
+            return;
+        }
+        this._proc = Gio.Subprocess.new([core, 'watch', '--interval', '10'],
+            Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE);
+        this._stdin = this._proc.get_stdin_pipe();
+        this._reader = new Gio.DataInputStream({base_stream: this._proc.get_stdout_pipe()});
+        this._read();
+    }
+
+    disable() {
+        this._dead = true;
+        try { this._send('quit'); } catch (_e) { /* already gone */ }
+        this._proc?.force_exit();
+        this._proc = null;
+        this._button?.destroy();
+        this._button = null;
+    }
+
+    _send(line) {
+        this._stdin?.write_all(`${line}\n`, null);
+        this._stdin?.flush(null);
+    }
+
+    _read() {
+        this._reader.read_line_async(GLib.PRIORITY_DEFAULT, null, (stream, res) => {
+            if (this._dead) return;
+            try {
+                const [bytes] = stream.read_line_finish_utf8(res);
+                if (bytes === null) return;
+                const msg = JSON.parse(bytes);
+                if (msg.type === 'state') {
+                    this._state = msg;
+                    const h = msg.health;
+                    this._label.set_text(h.id === 'ok' ? `🐏 ${msg.free_pct}%` : `${h.dot} ${msg.free_pct}%`);
+                    if (this._button.menu.isOpen) this._render();
+                } else if (msg.type === 'toast') {
+                    this._toast = msg.text;
+                    if (this._button.menu.isOpen) this._render();
+                }
+            } catch (e) { logError(e); }
+            this._read();
+        });
+    }
+
+    _text(text, cls, extra = {}) {
+        return new St.Label({text, style_class: cls, y_align: Clutter.ActorAlign.CENTER, ...extra});
+    }
+
+    _render() {
+        const st = this._state;
+        this._box.destroy_all_children();
+        if (!st) { this._box.add_child(this._text('starting…', 'baa-dim')); return; }
+        const tabs = new St.BoxLayout({style_class: 'baa-tabs', x_align: Clutter.ActorAlign.CENTER, style: 'margin-bottom: 10px;'});
+        for (const [id, title] of [['memory', 'Memory'], ['disk', 'Disk']]) {
+            const tab = new St.Button({label: title, style_class: 'baa-tab' + (this._tab === id ? ' baa-tab-on' : ''), can_focus: true});
+            tab.connect('clicked', () => {
+                this._tab = id;
+                if (id === 'disk') this._send('disk-scan 900');
+                this._render();
+            });
+            tabs.add_child(tab);
+        }
+        this._box.add_child(tabs);
+        if (this._tab === 'disk') this._renderDisk(st);
+        else this._renderMemory(st);
+        this._renderFooter(st);
+    }
+
+    _renderMemory(st) {
+        const h = st.health, color = COLORS[h.id];
+
+        // header: the sheep is the gauge
+        const top = new St.BoxLayout({style: 'spacing: 14px;'});
+        const sheep = new St.DrawingArea({width: 86, height: 68});
+        sheep.connect('repaint', a => drawSheep(a, woolFor(st.free_pct)));
+        top.add_child(sheep);
+        const text = new St.BoxLayout({vertical: true, y_align: Clutter.ActorAlign.CENTER});
+        const big = new St.BoxLayout();
+        big.add_child(this._text(`${st.free_pct}`, 'baa-big'));
+        big.add_child(this._text(' % RAM free', 'baa-dim'));
+        text.add_child(big);
+        text.add_child(this._text(`● ${h.title}`, 'baa-title', {style: `color: ${hex(color)};`}));
+        text.add_child(this._text(h.line, 'baa-dim'));
+        top.add_child(text);
+        this._box.add_child(top);
+
+        const spark = new St.DrawingArea({height: 30, x_expand: true, style: 'margin-top: 8px;'});
+        spark.connect('repaint', a => drawSpark(a, st.spark, color, st.minutes_to_red));
+        this._box.add_child(spark);
+        const swap = (st.memory?.swap_used_bytes ?? 0) / 1073741824;
+        this._box.add_child(this._text(`last ${Math.max(1, Math.floor(st.spark.length / 6))} min · swap ${swap.toFixed(1)} GB`, 'baa-tiny', {x_align: Clutter.ActorAlign.END}));
+
+        // shear card
+        if (st.findings.length) {
+            const card = new St.BoxLayout({style_class: 'baa-card', style: 'margin-top: 10px; spacing: 8px;'});
+            const info = new St.BoxLayout({vertical: true, x_expand: true});
+            info.add_child(this._text(size(st.freeable_bytes), 'baa-big', {style: 'font-size: 22px;'}));
+            info.add_child(this._text(`of wool to shear · ${st.findings.length} leftover${st.findings.length === 1 ? '' : 's'}`, 'baa-dim'));
+            card.add_child(info);
+            const busy = st.busy.length > 0;
+            const btn = new St.Button({label: busy ? 'Shearing…' : '✂️  Shear', style_class: 'baa-shear', reactive: !busy, can_focus: true, y_align: Clutter.ActorAlign.CENTER});
+            btn.connect('clicked', () => this._send('free-all'));
+            card.add_child(btn);
+            this._box.add_child(card);
+        }
+
+        // using the most
+        this._box.add_child(this._text('USING THE MOST', 'baa-section', {style: 'margin-top: 12px;'}));
+        const apps = st.apps.slice(0, 5), topBytes = apps[0]?.bytes ?? 1;
+        for (const app of apps) {
+            const row = new St.BoxLayout({style: 'spacing: 8px; margin-top: 4px;'});
+            const name = new St.BoxLayout({vertical: true, width: 128});
+            name.add_child(this._text(app.name, 'baa-title', {style: 'font-weight: normal; font-size: 12px;'}));
+            if (app.what) name.add_child(this._text(app.what, 'baa-tiny', {style: 'font-size: 10px;'}));
+            row.add_child(name);
+            const bar = new St.Widget({style_class: 'baa-bar', x_expand: true, y_align: Clutter.ActorAlign.CENTER, layout_manager: new Clutter.BinLayout()});
+            const fill = new St.Widget({style_class: 'baa-bar-fill', x_align: Clutter.ActorAlign.START, style: `background-color: ${hex(color)};`});
+            fill.x_expand = true;
+            bar.connect('notify::allocation', () => fill.set_width(Math.max(4, bar.width * app.bytes / topBytes)));
+            bar.add_child(fill);
+            row.add_child(bar);
+            row.add_child(this._text(`${(app.bytes / 1073741824).toFixed(1)} GB`, 'baa-dim', {width: 52, style: 'text-align: right;'}));
+            this._box.add_child(row);
+        }
+
+        for (const gpu of st.gpus ?? []) this._renderGpu(st, gpu);
+    }
+
+    _renderGpu(st, gpu) {
+        const pct = gpu.total_bytes ? 100 * gpu.free_bytes / gpu.total_bytes : 100;
+        const color = COLORS[pct < st.settings.crit ? 'critical' : pct < st.settings.warn ? 'tight' : 'ok'];
+        const head = new St.BoxLayout({style: 'margin-top: 12px;'});
+        head.add_child(this._text('GPU', 'baa-section', {x_expand: true}));
+        head.add_child(this._text(`${Math.round(pct)}% VRAM free`, 'baa-section'));
+        this._box.add_child(head);
+        const info = new St.BoxLayout({style: 'margin-top: 4px;'});
+        info.add_child(this._text(gpu.name, 'baa-title', {style: 'font-weight: normal; font-size: 12px;', x_expand: true}));
+        info.add_child(this._text(`${size(gpu.free_bytes)} free of ${size(gpu.total_bytes)} · ${gpu.utilization}% busy`, 'baa-dim'));
+        this._box.add_child(info);
+        this._box.add_child(this._bar(1 - pct / 100, color, 'margin-top: 4px;'));
+        for (const p of gpu.processes.slice(0, 5)) {
+            const row = new St.BoxLayout({style: 'margin-top: 3px;'});
+            row.add_child(this._text(p.name, 'baa-dim', {x_expand: true}));
+            row.add_child(this._text(size(p.used_bytes), 'baa-dim'));
+            this._box.add_child(row);
+        }
+    }
+
+    _bar(fraction, color, style = '') {
+        const bar = new St.Widget({style_class: 'baa-bar', x_expand: true, style, layout_manager: new Clutter.BinLayout()});
+        const fill = new St.Widget({style_class: 'baa-bar-fill', x_align: Clutter.ActorAlign.START, x_expand: true, style: `background-color: ${hex(color)};`});
+        bar.connect('notify::allocation', () => fill.set_width(Math.max(4, bar.width * Math.min(1, fraction))));
+        bar.add_child(fill);
+        return bar;
+    }
+
+    _renderDisk(st) {
+        const d = st.disk;
+        const head = new St.BoxLayout({y_align: Clutter.ActorAlign.END});
+        head.add_child(this._text(d.total_bytes ? (d.free_bytes / 1e9).toFixed(1) : '…', 'baa-big'));
+        head.add_child(this._text(' GB free', 'baa-dim', {x_expand: true}));
+        if (d.total_bytes) head.add_child(this._text(`of ${size(d.total_bytes)}`, 'baa-dim'));
+        this._box.add_child(head);
+        if (d.total_bytes) this._box.add_child(this._bar(1 - d.free_bytes / d.total_bytes, d.low ? COLORS.critical : [0.21, 0.52, 0.89], 'margin-top: 6px;'));
+
+        const busy = new Set(st.busy);
+        const junk = d.junk.filter(j => !j.review), review = d.junk.filter(j => j.review);
+        if (!d.scanned) this._box.add_child(this._text('checking…', 'baa-dim', {style: 'margin-top: 12px;'}));
+        else if (!junk.length && !review.length) this._box.add_child(this._text('✨ nothing to clean up', 'baa-title', {style: 'margin-top: 12px;'}));
+        if (junk.length) {
+            const sec = new St.BoxLayout({style: 'margin-top: 12px;'});
+            sec.add_child(this._text('DEV JUNK', 'baa-section', {x_expand: true}));
+            sec.add_child(this._text(`${size(junk.reduce((a, j) => a + j.bytes, 0))} you can clear`, 'baa-section'));
+            this._box.add_child(sec);
+            for (const j of junk.slice(0, 6)) this._junkRow(j, busy);
+        }
+        if (review.length) {
+            const sec = new St.BoxLayout({style: 'margin-top: 12px;'});
+            sec.add_child(this._text('LEFT BY AGENTS', 'baa-section', {x_expand: true}));
+            sec.add_child(this._text('check each one', 'baa-section'));
+            this._box.add_child(sec);
+            for (const j of review.slice(0, 6)) this._junkRow(j, busy);
+            if (review.length > 6) this._box.add_child(this._text(`+${review.length - 6} more in the window`, 'baa-tiny'));
+        }
+        // find more space
+        const ai = st.ai, working = ai.measuring || ai.asking;
+        if (st.verdicts) {
+            const safe = st.verdicts.filter(v => v.verdict === 'safe').slice(0, 5);
+            this._box.add_child(this._text('✨ Safe to delete', 'baa-section', {style: 'margin-top: 12px;'}));
+            for (const v of safe) {
+                const row = new St.BoxLayout({style: 'margin-top: 3px;'});
+                row.add_child(this._text(v.name, 'baa-title', {style: 'font-weight: normal; font-size: 12px;', x_expand: true}));
+                row.add_child(this._text(size(v.bytes), 'baa-dim'));
+                this._box.add_child(row);
+            }
+            if (!safe.length) this._box.add_child(this._text("nothing that's clearly safe", 'baa-dim'));
+        } else if (st.space && !ai.asking) {
+            this._box.add_child(this._text('Biggest folders', 'baa-section', {style: 'margin-top: 12px;'}));
+            for (const f of st.space.slice(0, 5)) {
+                const row = new St.BoxLayout({style: 'margin-top: 3px;'});
+                row.add_child(this._text(f.path.replace(d.path + '/', '').replaceAll('/', ' › '), 'baa-title', {style: 'font-weight: normal; font-size: 12px;', x_expand: true}));
+                row.add_child(this._text(size(f.bytes), 'baa-dim'));
+                this._box.add_child(row);
+            }
+        } else {
+            const label = ai.asking ? `asking ${ai.cli ?? 'AI'} what's safe…` : ai.measuring ? 'measuring your folders…' : '✨  Find more space';
+            const btn = new St.Button({label, style_class: 'baa-card', reactive: !working, can_focus: true, x_expand: true, style: 'margin-top: 12px; text-align: center;'});
+            btn.connect('clicked', () => this._send('space'));
+            this._box.add_child(btn);
+            if (ai.cli && !working) this._box.add_child(this._text(`only folder names + sizes go to ${ai.cli} · it never deletes`, 'baa-tiny', {x_align: Clutter.ActorAlign.CENTER}));
+        }
+    }
+
+    _junkRow(j, busy) {
+        const row = new St.BoxLayout({style: 'spacing: 10px; margin-top: 6px;'});
+        row.add_child(this._text(j.icon, 'baa-title'));
+        const text = new St.BoxLayout({vertical: true, x_expand: true});
+        text.add_child(this._text(j.title, 'baa-title', {style: 'font-weight: normal; font-size: 12px;'}));
+        const detail = this._text(j.blocked_by ?? j.detail, 'baa-dim', {style: j.blocked_by ? 'color: #f39c12;' : ''});
+        detail.clutter_text.line_wrap = true;
+        text.add_child(detail);
+        row.add_child(text);
+        const trashes = j.fix && typeof j.fix === 'object' && 'trash' in j.fix;
+        const verb = trashes ? 'Trash' : j.review ? 'Remove' : 'Clear';
+        const working = busy.has(j.id), blocked = !!j.blocked_by;
+        const btn = new St.Button({label: working ? 'Working…' : `${verb} ${size(j.bytes)}`, style_class: 'baa-small-btn', reactive: !working && !blocked, can_focus: true, y_align: Clutter.ActorAlign.CENTER});
+        if (working || blocked) btn.add_style_pseudo_class('disabled');
+        btn.connect('clicked', () => this._send(`clean ${j.id}`));
+        row.add_child(btn);
+        this._box.add_child(row);
+    }
+
+    _renderFooter(st) {
+        if (this._toast) this._box.add_child(this._text(`✓ ${this._toast}`, 'baa-dim', {style: 'color: #2ecc71; margin-top: 8px;'}));
+        const foot = new St.BoxLayout({style: 'margin-top: 12px; spacing: 8px;'});
+        const sc = st.score;
+        foot.add_child(this._text(sc.all > 0 ? `🐑 baa'd ${size(sc.today)} today · ${size(sc.all)} all time` : '🐑 nothing baa\'d yet', 'baa-dim', {x_expand: true}));
+        const more = new St.Button({label: 'Open window', style_class: 'baa-dim', can_focus: true});
+        more.connect('clicked', () => {
+            this._button.menu.close();
+            GLib.spawn_command_line_async(GLib.build_filenamev([GLib.get_home_dir(), '.local/share/baa-linux/start']) + ' --show');
+        });
+        foot.add_child(more);
+        this._box.add_child(foot);
+    }
+}

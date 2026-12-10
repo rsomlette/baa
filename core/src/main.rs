@@ -4,6 +4,7 @@ mod service;
 mod ask;
 mod disk;
 mod engine;
+mod gpu;
 mod model;
 mod platform;
 mod trash;

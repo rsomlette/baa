@@ -223,10 +223,10 @@ def tray():
         """The panel label and the menu. The rules and numbers all come from the core."""
         try:
             h, percent = st['health'], st['free_pct']
-            gpu = gpu_info()
+            gpus = st.get('gpus') or []
             label = f'{h["dot"]} {percent}% free'
-            if gpu and gpu[0][0][2]:
-                first_gpu = 100 * gpu[0][0][3] / gpu[0][0][2]
+            if gpus and gpus[0]['total_bytes']:
+                first_gpu = 100 * gpus[0]['free_bytes'] / gpus[0]['total_bytes']
                 label = f'{h["dot"]} RAM {percent}% | {dot(first_gpu)} GPU {first_gpu:.0f}% free'
             indicator.set_label(label, '🟢 RAM 100% | 🟢 GPU 100% free')
             mem = st['memory']
@@ -246,20 +246,18 @@ def tray():
                 add(menu, f'✂️  Shear all ({size(st["freeable_bytes"])})', lambda _i: client.send('free-all'))
             menu.append(Gtk.SeparatorMenuItem())
             current_processes = processes()
-            if gpu:
-                devices, gpu_processes = gpu
+            if gpus:
                 by_pid = {process[1]: process for process in current_processes}
-                for uuid, name, gpu_total, gpu_free, utilization in devices:
-                    gpu_percent = 100 * gpu_free / gpu_total if gpu_total else 0
-                    add(menu, f'{dot(gpu_percent)} {name}: {human(gpu_free)} / {human(gpu_total)} VRAM free ({gpu_percent:.0f}%)')
-                    add(menu, f'GPU utilization: {utilization}%')
-                    for _, pid, process_name, used in sorted((p for p in gpu_processes if p[0] == uuid), key=lambda p: p[3], reverse=True)[:10]:
-                        process = by_pid.get(pid)
-                        item = add(menu, f'{Path(process_name).name[:25]} | {human(used)} VRAM | PID {pid}')
+                for g in gpus:
+                    gpu_percent = 100 * g['free_bytes'] / g['total_bytes'] if g['total_bytes'] else 0
+                    add(menu, f'{dot(gpu_percent)} {g["name"]}: {human(g["free_bytes"])} / {human(g["total_bytes"])} VRAM free ({gpu_percent:.0f}%)')
+                    add(menu, f'GPU utilization: {g["utilization"]}%')
+                    for p in g['processes'][:10]:
+                        process = by_pid.get(p['pid'])
+                        item = add(menu, f'{p["name"][:25]} | {human(p["used_bytes"])} VRAM | PID {p["pid"]}')
                         if process:
                             item.set_sensitive(True)
-                            item.connect('activate', stop_process, process, used)
-                    notify_gpu(uuid, name, gpu_percent, gpu_free, gpu_processes)
+                            item.connect('activate', stop_process, process, p['used_bytes'])
                 menu.append(Gtk.SeparatorMenuItem())
             add(menu, 'Largest processes (click to review)')
             for process in current_processes[:10]:
@@ -274,19 +272,6 @@ def tray():
             indicator.set_menu(menu)
         except (OSError, ValueError, KeyError) as exc:
             print(f'Baa refresh failed: {exc}', file=sys.stderr)
-
-    def notify_gpu(uuid, name, gpu_percent, gpu_free, gpu_processes):
-        """GPU memory is read here (NVIDIA only), so its warning is raised here, with the same limits."""
-        gpu_level = level_for(gpu_percent)
-        previous, last = state['gpu'].get(uuid, (None, 0))
-        now = time.monotonic()
-        if gpu_level != 'normal' and (gpu_level != previous or now - last > 900):
-            top_gpu = sorted(((p[3], Path(p[2]).name) for p in gpu_processes if p[0] == uuid), reverse=True)
-            detail = f' Biggest: {culprits(top_gpu)}.' if top_gpu else ''
-            subprocess.Popen(['notify-send', '-a', 'Baa', 'GPU memory running low',
-                              f'{name}: {gpu_percent:.0f}% VRAM free ({human(gpu_free)}).{detail}'])
-            last = now
-        state['gpu'][uuid] = (gpu_level, last)
 
     if not find_core():
         menu = Gtk.Menu()

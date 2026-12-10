@@ -13,6 +13,10 @@ impl Platform for Linux {
         "linux"
     }
 
+    fn gpus(&self) -> Vec<crate::gpu::Gpu> {
+        crate::gpu::nvidia()
+    }
+
     fn memory(&self) -> io::Result<Memory> {
         parse_meminfo(&fs::read_to_string("/proc/meminfo")?)
     }

@@ -92,6 +92,7 @@ struct Brain<P: Platform + Copy + Send + Sync + 'static> {
     memory: Option<crate::model::Memory>,
     disk_free: f64,
     disk_total: f64,
+    gpus: Vec<crate::gpu::Gpu>,
     disk: Option<DiskScan>,
     disk_scanning: bool,
     last_disk_scan: Option<f64>,
@@ -153,6 +154,13 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
         if let Ok(d) = platform::disk(&self.home) {
             self.disk_free = d.available_bytes as f64;
             self.disk_total = d.total_bytes as f64;
+        }
+        self.gpus = self.platform.gpus();
+        let (warn, crit) = (self.saved.warn, self.saved.crit);
+        for g in self.gpus.clone() {
+            if let Some(n) = self.policy.gpu_low(now, &g, warn, crit) {
+                self.notify(n)?;
+            }
         }
         if let Some(scan) = self.scan_now() {
             self.scan = scan;
@@ -260,7 +268,7 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
             "per_min": self.per_min, "minutes_to_red": self.minutes_to_red, "spark": self.spark,
             "apps": apps, "groups": self.groups(),
             "findings": self.scan.findings.iter().map(Self::finding_json).collect::<Vec<_>>(),
-            "freeable_bytes": self.scan.freeable_bytes, "disk": disk,
+            "freeable_bytes": self.scan.freeable_bytes, "disk": disk, "gpus": self.gpus,
             "space": self.space, "verdicts": self.verdicts,
             "ai": {"cli": ask::cli(&self.home).map(|c| c.name), "error": self.ai_error, "asking": self.asking, "measuring": self.measuring},
             "busy": busy,
@@ -470,7 +478,7 @@ pub fn run<P: Platform + Copy + Send + Sync + 'static>(platform: P, home: PathBu
     let mut brain = Brain {
         platform, home, tx: tx.clone(), engine: Engine::new(), policy, saved, history: vec![], spark: vec![],
         scan: Scan { apps: vec![], findings: vec![], freeable_bytes: 0.0 }, per_min: 0.0, minutes_to_red: None, memory: None,
-        disk_free: 0.0, disk_total: 0.0, disk: None, disk_scanning: false, last_disk_scan: None, started: now_secs(),
+        disk_free: 0.0, disk_total: 0.0, gpus: Vec::new(), disk: None, disk_scanning: false, last_disk_scan: None, started: now_secs(),
         space: None, verdicts: None, measuring: false, asking: false, ai_error: None, busy: HashSet::new(), out: io::stdout(),
     };
     let ticker = tx.clone();
