@@ -160,7 +160,10 @@ export default class BaaExtension extends Extension {
         this._box.destroy_all_children();
         if (!st) { this._box.add_child(this._text('starting…', 'baa-dim')); return; }
         const tabs = new St.BoxLayout({style_class: 'baa-tabs', x_align: Clutter.ActorAlign.CENTER, style: 'margin-bottom: 10px;'});
-        for (const [id, title] of [['memory', 'Memory'], ['disk', 'Disk']]) {
+        const tabList = [['memory', 'Memory'], ['disk', 'Disk']];
+        if (st.gpus?.length) tabList.push(['gpu', 'GPU']);
+        if (this._tab === 'gpu' && !st.gpus?.length) this._tab = 'memory';
+        for (const [id, title] of tabList) {
             const tab = new St.Button({label: title, style_class: 'baa-tab' + (this._tab === id ? ' baa-tab-on' : ''), can_focus: true});
             tab.connect('clicked', () => {
                 this._tab = id;
@@ -171,6 +174,7 @@ export default class BaaExtension extends Extension {
         }
         this._box.add_child(tabs);
         if (this._tab === 'disk') this._renderDisk(st);
+        else if (this._tab === 'gpu') this._renderGpuTab(st);
         else this._renderMemory(st);
         this._renderFooter(st);
     }
@@ -232,26 +236,36 @@ export default class BaaExtension extends Extension {
             this._box.add_child(row);
         }
 
-        for (const gpu of st.gpus ?? []) this._renderGpu(st, gpu);
     }
 
-    _renderGpu(st, gpu) {
-        const pct = gpu.total_bytes ? 100 * gpu.free_bytes / gpu.total_bytes : 100;
-        const color = COLORS[pct < st.settings.crit ? 'critical' : pct < st.settings.warn ? 'tight' : 'ok'];
-        const head = new St.BoxLayout({style: 'margin-top: 12px;'});
-        head.add_child(this._text('GPU', 'baa-section', {x_expand: true}));
-        head.add_child(this._text(`${Math.round(pct)}% VRAM free`, 'baa-section'));
-        this._box.add_child(head);
-        const info = new St.BoxLayout({style: 'margin-top: 4px;'});
-        info.add_child(this._text(gpu.name, 'baa-title', {style: 'font-weight: normal; font-size: 12px;', x_expand: true}));
-        info.add_child(this._text(`${size(gpu.free_bytes)} free of ${size(gpu.total_bytes)} · ${gpu.utilization}% busy`, 'baa-dim'));
-        this._box.add_child(info);
-        this._box.add_child(this._bar(1 - pct / 100, color, 'margin-top: 4px;'));
-        for (const p of gpu.processes.slice(0, 5)) {
-            const row = new St.BoxLayout({style: 'margin-top: 3px;'});
-            row.add_child(this._text(p.name, 'baa-dim', {x_expand: true}));
-            row.add_child(this._text(size(p.used_bytes), 'baa-dim'));
-            this._box.add_child(row);
+    _renderGpuTab(st) {
+        for (const gpu of st.gpus) {
+            const pct = gpu.total_bytes ? 100 * gpu.free_bytes / gpu.total_bytes : 100;
+            const level = pct < st.settings.crit ? 'critical' : pct < st.settings.warn ? 'tight' : 'ok';
+            const color = COLORS[level];
+            const used = gpu.total_bytes - gpu.free_bytes;
+            const head = new St.BoxLayout({y_align: Clutter.ActorAlign.END});
+            head.add_child(this._text(`${Math.round(pct)}`, 'baa-big'));
+            head.add_child(this._text('% VRAM free', 'baa-dim', {x_expand: true}));
+            head.add_child(this._text(`${gpu.utilization}% busy`, 'baa-dim'));
+            this._box.add_child(head);
+            this._box.add_child(this._bar(used / gpu.total_bytes, color, 'margin-top: 6px;'));
+            const info = new St.BoxLayout({style: 'margin-top: 4px;'});
+            info.add_child(this._text(gpu.name, 'baa-dim', {x_expand: true}));
+            info.add_child(this._text(`${size(used)} used of ${size(gpu.total_bytes)}`, 'baa-dim'));
+            this._box.add_child(info);
+            const sec = new St.BoxLayout({style: 'margin-top: 12px;'});
+            sec.add_child(this._text('USING THE MOST', 'baa-section', {x_expand: true}));
+            this._box.add_child(sec);
+            if (!gpu.processes.length) this._box.add_child(this._text('nothing is using it right now', 'baa-dim', {style: 'margin-top: 4px;'}));
+            const top = gpu.processes[0]?.used_bytes ?? 1;
+            for (const p of gpu.processes.slice(0, 8)) {
+                const row = new St.BoxLayout({style: 'spacing: 8px; margin-top: 4px;'});
+                row.add_child(this._text(p.name, 'baa-title', {style: 'font-weight: normal; font-size: 12px;', width: 128}));
+                row.add_child(this._bar(p.used_bytes / top, color));
+                row.add_child(this._text(size(p.used_bytes), 'baa-dim', {width: 60, style: 'text-align: right;'}));
+                this._box.add_child(row);
+            }
         }
     }
 

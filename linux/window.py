@@ -255,7 +255,8 @@ class BaaWindow(Gtk.Window):
 
         self.memory_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         self.disk_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        for name, title, box in (('memory', 'Memory', self.memory_box), ('disk', 'Disk', self.disk_box)):
+        self.gpu_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        for name, title, box in (('memory', 'Memory', self.memory_box), ('disk', 'Disk', self.disk_box), ('gpu', 'GPU', self.gpu_box)):
             scrolled = Gtk.ScrolledWindow()
             scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
             scrolled.set_propagate_natural_height(True)
@@ -373,6 +374,10 @@ class BaaWindow(Gtk.Window):
         if self.get_visible():
             self._fill(self.memory_box, self._memory)
             self._fill(self.disk_box, self._disk)
+            self._fill(self.gpu_box, self._gpu_tab)
+            gpu_page = self.gpu_box.get_parent().get_parent() if self.gpu_box.get_parent() else None
+            if gpu_page:
+                gpu_page.set_visible(bool(state.get('gpus')))
 
     def _fill(self, box, builder):
         if box is self.memory_box and self.sheep.get_parent():
@@ -450,7 +455,8 @@ class BaaWindow(Gtk.Window):
             row.pack_end(label(f'{app["bytes"] / 1073741824:.1f} GB', small=True, dim=True, wrap=False, xalign=1.0), False, False, 0)
             box.pack_start(row, False, False, 0)
 
-        for gpu in st.get('gpus') or []:
+    def _gpu_tab(self, box):
+        for gpu in self.state.get('gpus') or []:
             self._gpu(box, gpu)
 
     def _gpu(self, box, gpu):
@@ -465,7 +471,9 @@ class BaaWindow(Gtk.Window):
                                           'tight' if free_pct < self.state['settings']['warn'] else 'ok')
         bar.set_fraction(1 - free_pct / 100)
         box.pack_start(bar, False, False, 0)
-        for proc in gpu['processes'][:5]:
+        if not gpu['processes']:
+            box.pack_start(label('nothing is using it right now', small=True, dim=True), False, False, 0)
+        for proc in gpu['processes'][:8]:
             line = Gtk.Box(spacing=8)
             line.pack_start(label(proc['name'], small=True, wrap=False), True, True, 0)
             line.pack_end(label(size(proc['used_bytes']), small=True, dim=True, wrap=False), False, False, 0)
