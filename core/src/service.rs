@@ -95,6 +95,10 @@ struct Brain<P: Platform + Copy + Send + Sync + 'static> {
     gpus: Vec<crate::gpu::Gpu>,
     disk: Option<DiskScan>,
     disk_scanning: bool,
+    scan_started: f64,
+    /// Items cleaned since the last scan began, and when. They stay out of the list even if a scan
+    /// that started before the clean finishes afterwards.
+    cleaned: Vec<(String, f64)>,
     last_disk_scan: Option<f64>,
     started: f64,
     space: Option<Vec<Space>>,
@@ -194,6 +198,7 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
             return;
         }
         self.disk_scanning = true;
+        self.scan_started = now_secs();
         let (tx, platform, home) = (self.tx.clone(), self.platform, self.home.clone());
         let cleaned = disk::load_cleaned(&home);
         std::thread::spawn(move || {
@@ -432,14 +437,27 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
                 self.busy.remove(&id);
                 if error.is_none() {
                     self.sheared(bytes)?;
+                    // Gone from the list right now; the rescan below only confirms it.
+                    self.cleaned.push((id.clone(), now_secs()));
+                    if let Some(d) = self.disk.as_mut() {
+                        d.junk.retain(|j| j.id != id);
+                        d.reclaimable_bytes = d.junk.iter().filter(|j| !j.review).map(|j| j.bytes).sum();
+                    }
                 }
                 self.toast(text)?;
                 self.last_disk_scan = None;
                 self.start_disk_scan();
                 self.state()?;
             }
-            Msg::DiskDone(scan) => {
+            Msg::DiskDone(mut scan) => {
                 self.disk_scanning = false;
+                // A scan that began after a clean already saw the result; an older one may not have.
+                let started = self.scan_started;
+                self.cleaned.retain(|(_, at)| *at >= started);
+                if !self.cleaned.is_empty() {
+                    scan.junk.retain(|j| !self.cleaned.iter().any(|(id, _)| *id == j.id));
+                    scan.reclaimable_bytes = scan.junk.iter().filter(|j| !j.review).map(|j| j.bytes).sum();
+                }
                 self.last_disk_scan = Some(now_secs());
                 if let Some(n) = self.policy.disk_low(now_secs(), self.disk_free, self.disk_total, &scan.junk) {
                     self.notify(n)?;
@@ -478,7 +496,7 @@ pub fn run<P: Platform + Copy + Send + Sync + 'static>(platform: P, home: PathBu
     let mut brain = Brain {
         platform, home, tx: tx.clone(), engine: Engine::new(), policy, saved, history: vec![], spark: vec![],
         scan: Scan { apps: vec![], findings: vec![], freeable_bytes: 0.0 }, per_min: 0.0, minutes_to_red: None, memory: None,
-        disk_free: 0.0, disk_total: 0.0, gpus: Vec::new(), disk: None, disk_scanning: false, last_disk_scan: None, started: now_secs(),
+        disk_free: 0.0, disk_total: 0.0, gpus: Vec::new(), disk: None, disk_scanning: false, scan_started: 0.0, cleaned: Vec::new(), last_disk_scan: None, started: now_secs(),
         space: None, verdicts: None, measuring: false, asking: false, ai_error: None, busy: HashSet::new(), out: io::stdout(),
     };
     let ticker = tx.clone();

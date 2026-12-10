@@ -143,6 +143,11 @@ fn a_disk_scan_on_request_reports_junk_and_clean_moves_it_to_the_trash() {
     assert!(!cache.exists());
     let done = w.wait("state", |s| s["score"]["all"].as_f64().unwrap_or(0.0) > 0.0);
     assert!(done["score"]["today"].as_f64().unwrap() > 200e6);
+    // It leaves the list at once, not 30 seconds later when the rescan finishes.
+    let still = |s: &serde_json::Value| s["disk"]["junk"].as_array().unwrap().iter().any(|j| j["id"] == "gradle");
+    assert!(!still(&done), "cleaned item still listed: {done}");
+    let rescanned = w.wait("state", |s| s["disk"]["scanning"] == false);
+    assert!(!still(&rescanned), "it came back after the rescan");
     let _ = std::fs::remove_dir_all(&h);
 }
 
