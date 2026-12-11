@@ -100,7 +100,10 @@ export default class BaaExtension extends Extension {
 
         const item = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
         this._box = new St.BoxLayout({vertical: true, style_class: 'baa-popover', x_expand: true});
-        item.add_child(this._box);
+        const scroll = new St.ScrollView({style: 'max-height: 640px;', hscrollbar_policy: St.PolicyType.NEVER,
+            vscrollbar_policy: St.PolicyType.AUTOMATIC, overlay_scrollbars: true, x_expand: true});
+        scroll.set_child(this._box);
+        item.add_child(scroll);
         this._button.menu.addMenuItem(item);
         this._button.menu.connect('open-state-changed', (_m, open) => open && this._render());
         Main.panel.addToStatusArea('baa', this._button);
@@ -143,14 +146,48 @@ export default class BaaExtension extends Extension {
                     this._state = msg;
                     const h = msg.health;
                     this._label.set_text(h.id === 'ok' ? `🐏 ${msg.free_pct}%` : `${h.dot} ${msg.free_pct}%`);
+                    const c = COLORS[h.id];
+                    this._label.set_style(c && h.id !== 'ok' ? `color: ${hex(c)}; font-weight: bold;` : '');
                     if (this._button.menu.isOpen) this._render();
                 } else if (msg.type === 'toast') {
                     this._toast = msg.text;
                     if (this._button.menu.isOpen) this._render();
+                } else if (msg.type === 'notice') {
+                    this._notify(msg);
+                } else if (msg.type === 'sheared') {
+                    if (!this._state?.settings?.muted) this._baa();
                 }
             } catch (e) { logError(e); }
             this._read();
         });
+    }
+
+    // Same desktop notification the tray used: a button on it sends its command back to the core.
+    _notify(notice) {
+        const icon = GLib.build_filenamev([GLib.get_home_dir(), 'Documents/baa/icon/icon_1024.png']);
+        const body = [notice.subtitle, notice.body].filter(Boolean).join('\n');
+        const argv = ['notify-send', '-a', 'Baa', '-i', icon, notice.title, body];
+        const action = notice.action;
+        if (notice.button && action) argv.splice(1, 0, `--action=do=${notice.button}`, '--wait');
+        try {
+            const proc = Gio.Subprocess.new(argv, Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
+            proc.communicate_utf8_async(null, null, (p, res) => {
+                try {
+                    const [, out] = p.communicate_utf8_finish(res);
+                    if (!this._dead && action && out?.trim() === 'do') this._send(`${action.kind} ${action.id}`);
+                } catch (_e) { /* notification closed */ }
+            });
+        } catch (e) { logError(e); }
+    }
+
+    _baa() {
+        const wav = GLib.build_filenamev([GLib.get_home_dir(), 'Documents/baa/sounds/baa.wav']);
+        for (const player of ['pw-play', 'paplay', 'aplay']) {
+            if (GLib.find_program_in_path(player) && GLib.file_test(wav, GLib.FileTest.EXISTS)) {
+                try { Gio.Subprocess.new([player, wav], Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE); } catch (_e) { /* no sound */ }
+                return;
+            }
+        }
     }
 
     _text(text, cls, extra = {}) {
@@ -267,7 +304,7 @@ export default class BaaExtension extends Extension {
             const top = gpu.processes[0]?.used_bytes ?? 1;
             for (const p of gpu.processes.slice(0, 8)) {
                 const row = new St.BoxLayout({style: 'spacing: 8px; margin-top: 4px;'});
-                row.add_child(this._text(p.name, 'baa-title', {style: 'font-weight: normal; font-size: 12px;', width: 128}));
+                row.add_child(this._text(String(p.name).split(' ')[0], 'baa-title', {style: 'font-weight: normal; font-size: 12px;', width: 128}));
                 row.add_child(this._bar(p.used_bytes / top, color));
                 row.add_child(this._text(size(p.used_bytes), 'baa-dim', {width: 60, style: 'text-align: right;'}));
                 this._box.add_child(row);

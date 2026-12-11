@@ -125,6 +125,16 @@ def play_baa():
             return
 
 
+def extension_enabled():
+    """True when the Baa GNOME Shell extension is on, so the tray icon would only duplicate it."""
+    try:
+        out = subprocess.run(['gsettings', 'get', 'org.gnome.shell', 'enabled-extensions'],
+                             capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return 'baa@baa.local' in out
+
+
 def tray():
     import gi
     gi.require_version('Gtk', '3.0')
@@ -136,11 +146,14 @@ def tray():
 
     icon = str(Path(__file__).resolve().parent.parent / 'icon' / 'icon_1024.png')
     indicator = Indicator.Indicator.new('baa-linux', icon, Indicator.IndicatorCategory.SYSTEM_SERVICES)
-    indicator.set_status(Indicator.IndicatorStatus.ACTIVE)
+    shell_extension = extension_enabled()
+    indicator.set_status(Indicator.IndicatorStatus.PASSIVE if shell_extension else Indicator.IndicatorStatus.ACTIVE)
     state = {'gpu': {}, 'last': None}
 
     client = CoreClient(lambda message: on_message(message), post=GLib.idle_add)
     window = BaaWindow(client, Gtk.main_quit)
+    if shell_extension:   # the extension owns notifications and the top bar; this is just the window
+        window.connect('hide', lambda *_: Gtk.main_quit())
 
     def show_window(_item=None):
         window.show_all()
@@ -173,12 +186,13 @@ def tray():
             window.update(message)
             refresh_tray(message)
         elif kind == 'notice':
-            notify(message)
+            if not shell_extension:
+                notify(message)
         elif kind == 'toast':
             window.flash(message['text'])
         elif kind == 'sheared':
             window.burst()
-            if state['last'] and not state['last']['settings']['muted']:
+            if not shell_extension and state['last'] and not state['last']['settings']['muted']:
                 play_baa()
 
     def stop_process(_item, process, gpu_memory=None):
