@@ -386,8 +386,6 @@ class BaaWindow(Gtk.Window):
             self._fill(self.memory_box, self._memory)
             self._fill(self.disk_box, self._disk)
             self._fill(self.gpu_box, self._gpu_tab)
-            if state['disk'].get('scanning') and not getattr(self, '_tick', None):
-                self._tick = GLib.timeout_add_seconds(1, self._scan_tick)
             gpu_page = self.gpu_box.get_parent().get_parent() if self.gpu_box.get_parent() else None
             if gpu_page:
                 gpu_page.set_visible(bool(state.get('gpus')))
@@ -402,12 +400,6 @@ class BaaWindow(Gtk.Window):
                 child.destroy()
         builder(box)
         box.show_all()
-
-    def _scan_tick(self):
-        self._tick = None
-        if self.state and self.state['disk'].get('scanning') and self.get_visible():
-            self.refresh()
-        return False
 
     def refresh(self):
         if self.state:
@@ -562,11 +554,10 @@ class BaaWindow(Gtk.Window):
         self._scan_status(box, d)
         if not d['scanned']:
             # Nothing to show yet: say what is happening instead of an empty tab.
-            running = max(0, round(time.time() - d['scan_started'])) if d.get('scan_started') else 0
             usual = (f'last time it took {round(d["last_scan_secs"])} s' if d.get('last_scan_secs')
                      else 'the first one usually takes under a minute')
             box.pack_start(label('🔍 scanning your disk…' if d['scanning'] else '🔍 starting the first scan…', bold=True, xalign=0.5), False, False, 8)
-            box.pack_start(label(f'{running} s so far · {usual}' if d['scanning'] else 'it begins a few seconds after Baa starts',
+            box.pack_start(label(usual if d['scanning'] else 'it begins a few seconds after Baa starts',
                                  small=True, dim=True, xalign=0.5), False, False, 0)
             box.pack_start(label('looking for caches, old builds and what agents left behind', small=True, dim=True, xalign=0.5), False, False, 0)
         elif not junk and not review:
@@ -596,9 +587,8 @@ class BaaWindow(Gtk.Window):
         secs = max(0, time.time() - d['scanned_at']) if d.get('scanned_at') else 0
         row = Gtk.Box(spacing=8)
         if d['scanning']:
-            running = max(0, round(time.time() - d['scan_started'])) if d.get('scan_started') else 0
             note = f' · this list is from {ago(secs)}, buttons wait for the new one' if d.get('cached') else ''
-            row.pack_start(label(f'↻ refreshing… {running} s{note}', small=True, dim=True), True, True, 0)
+            row.pack_start(label(f'↻ refreshing…{note}', small=True, dim=True), True, True, 0)
         else:
             waiting = ' · refresh waits until the machine is quiet' if d.get('waiting') else ''
             row.pack_start(label(f'scanned {ago(secs)}{waiting}', small=True, dim=True), True, True, 0)

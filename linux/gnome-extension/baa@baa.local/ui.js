@@ -262,9 +262,6 @@ export default class BaaExtension extends Extension {
     _render() {
         const st = this._state;
         if (this._tickId) { GLib.source_remove(this._tickId); this._tickId = 0; }
-        if (st?.disk?.scanning && this._tab === 'disk' && this._button?.menu.isOpen) {
-            this._tickId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, () => { this._tickId = 0; this._render(); return GLib.SOURCE_REMOVE; });
-        }
         this._box.destroy_all_children();
         if (!st) { this._box.add_child(this._text('starting…', 'baa-dim')); return; }
         if (this._tab === 'settings') { this._renderSettings(st); this._renderFooter(st); return; }
@@ -451,9 +448,8 @@ export default class BaaExtension extends Extension {
             // Nothing to show yet: say what is happening instead of an empty tab.
             const box = new St.BoxLayout({vertical: true, x_align: Clutter.ActorAlign.CENTER, style: 'margin-top: 16px; margin-bottom: 8px;'});
             box.add_child(this._text(d.scanning ? '🔍 scanning your disk…' : '🔍 starting the first scan…', 'baa-title', {x_align: Clutter.ActorAlign.CENTER}));
-            const secs = d.scan_started ? Math.max(0, Math.round(Date.now() / 1000 - d.scan_started)) : 0;
             const usual = d.last_scan_secs ? `last time it took ${Math.round(d.last_scan_secs)} s` : 'the first one usually takes under a minute';
-            box.add_child(this._text(d.scanning ? `${secs} s so far · ${usual}` : 'it begins a few seconds after Baa starts', 'baa-dim', {x_align: Clutter.ActorAlign.CENTER}));
+            box.add_child(this._text(d.scanning ? usual : 'it begins a few seconds after Baa starts', 'baa-dim', {x_align: Clutter.ActorAlign.CENTER}));
             box.add_child(this._text('looking for caches, old builds and what agents left behind', 'baa-tiny', {x_align: Clutter.ActorAlign.CENTER}));
             this._box.add_child(box);
         } else if (!junk.length && !review.length) this._box.add_child(this._text('✨ nothing to clean up', 'baa-title', {style: 'margin-top: 12px;'}));
@@ -507,8 +503,7 @@ export default class BaaExtension extends Extension {
         const secs = d.scanned_at ? Math.max(0, Date.now() / 1000 - d.scanned_at) : 0;
         const row = new St.BoxLayout({style: 'margin-top: 6px; spacing: 8px;'});
         if (d.scanning) {
-            const running = d.scan_started ? Math.max(0, Math.round(Date.now() / 1000 - d.scan_started)) : 0;
-            row.add_child(this._text(`↻ refreshing… ${running} s${d.cached ? ' · this list is from ' + ago(secs) + ', buttons wait for the new one' : ''}`, 'baa-tiny', {x_expand: true}));
+            row.add_child(this._text(`↻ refreshing…${d.cached ? ' · this list is from ' + ago(secs) + ', buttons wait for the new one' : ''}`, 'baa-tiny', {x_expand: true}));
         } else {
             row.add_child(this._text(`scanned ${ago(secs)}${d.waiting ? ' · refresh waits until the machine is quiet' : ''}`, 'baa-tiny', {x_expand: true}));
             const again = new St.Button({label: '↻ Rescan', style_class: 'baa-tiny', can_focus: true});
