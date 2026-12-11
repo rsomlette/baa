@@ -96,7 +96,12 @@ export default class BaaExtension extends Extension {
         this._tab = 'memory';
         this._button = new PanelMenu.Button(0.5, 'Baa', false);
         this._label = new St.Label({text: '🐏', y_align: Clutter.ActorAlign.CENTER});
-        this._button.add_child(this._label);
+        // Disk and GPU as two hairline meters beside the RAM number: fill = how full, colour = how worried to be.
+        const row = new St.BoxLayout({y_align: Clutter.ActorAlign.CENTER});
+        this._meters = {disk: this._meter(), gpu: this._meter()};
+        row.add_child(this._label);
+        for (const m of Object.values(this._meters)) row.add_child(m);
+        this._button.add_child(row);
 
         const item = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
         this._box = new St.BoxLayout({vertical: true, style_class: 'baa-popover', x_expand: true});
@@ -130,6 +135,29 @@ export default class BaaExtension extends Extension {
         this._button = null;
     }
 
+    _meter() {
+        const area = new St.DrawingArea({width: 5, height: 16, y_align: Clutter.ActorAlign.CENTER, style: 'margin-left: 4px;', visible: false});
+        area._frac = 0; area._color = [0.5, 0.5, 0.5];
+        area.connect('repaint', () => {
+            const cr = area.get_context(), [w, h] = area.get_surface_size();
+            cr.setSourceRGBA(1, 1, 1, 0.18); cr.rectangle(0, 0, w, h); cr.fill();
+            const fh = Math.max(2, Math.round(h * area._frac));
+            cr.setSourceRGB(...area._color); cr.rectangle(0, h - fh, w, fh); cr.fill();
+            cr.$dispose();
+        });
+        return area;
+    }
+
+    // used = 0..1 of the resource; free percent against the same warn/crit lines as RAM.
+    _setMeter(name, used, freePct, settings) {
+        const m = this._meters[name];
+        if (used === null) { m.visible = false; return; }
+        m.visible = true;
+        m._frac = Math.min(1, Math.max(0, used));
+        m._color = freePct <= settings.crit ? COLORS.critical : freePct <= settings.warn ? COLORS.tight : [0.21, 0.52, 0.89];
+        m.queue_repaint();
+    }
+
     _send(line) {
         this._stdin?.write_all(`${line}\n`, null);
         this._stdin?.flush(null);
@@ -146,6 +174,9 @@ export default class BaaExtension extends Extension {
                     this._state = msg;
                     const h = msg.health;
                     this._label.set_text(h.id === 'ok' ? `🐏 ${msg.free_pct}%` : `${h.dot} ${msg.free_pct}%`);
+                    const d = msg.disk, g = msg.gpus?.[0];
+                    this._setMeter('disk', d?.total_bytes ? 1 - d.free_bytes / d.total_bytes : null, d?.total_bytes ? 100 * d.free_bytes / d.total_bytes : 100, msg.settings);
+                    this._setMeter('gpu', g?.total_bytes ? 1 - g.free_bytes / g.total_bytes : null, g?.total_bytes ? 100 * g.free_bytes / g.total_bytes : 100, msg.settings);
                     const c = COLORS[h.id];
                     this._label.set_style(c && h.id !== 'ok' ? `color: ${hex(c)}; font-weight: bold;` : '');
                     if (this._button.menu.isOpen) this._render();
