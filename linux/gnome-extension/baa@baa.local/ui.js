@@ -95,19 +95,17 @@ export default class BaaExtension extends Extension {
         this._state = null;
         this._tab = 'memory';
         this._button = new PanelMenu.Button(0.5, 'Baa', false);
-        this._label = new St.Label({text: '…', style: 'margin-left: 4px;', y_align: Clutter.ActorAlign.CENTER});
-        // Disk and GPU as two hairline meters beside the RAM number: fill = how full, colour = how worried to be.
-        const row = new St.BoxLayout({y_align: Clutter.ActorAlign.CENTER});
+        this._label = new St.Label({text: '…', y_align: Clutter.ActorAlign.CENTER});
+        // The top-bar item is built from the layout the core keeps (`settings.bar`), so Settings can reorder it.
+        this._row = new St.BoxLayout({y_align: Clutter.ActorAlign.CENTER});
         this._meters = {ram: this._meter(), disk: this._meter(), gpu: this._meter()};
         this._pcts = {ram: this._label, disk: this._pctLabel(), gpu: this._pctLabel()};
-        for (const k of ['ram', 'disk', 'gpu']) {
-            const section = new St.BoxLayout({y_align: Clutter.ActorAlign.CENTER, style: k === 'ram' ? '' : 'margin-left: 9px;'});
-            section.add_child(this._meters[k]);
-            section.add_child(this._pcts[k]);
-            this._sections = {...this._sections, [k]: section};
-            row.add_child(section);
-        }
-        this._button.add_child(row);
+        this._sections = {};
+        for (const k of ['ram', 'disk', 'gpu']) this._sections[k] = new St.BoxLayout({y_align: Clutter.ActorAlign.CENTER, style: 'spacing: 4px;'});
+        this._icon = new St.Label({text: '🐏', y_align: Clutter.ActorAlign.CENTER});
+        this._layoutKey = '';
+        this._layoutBar({bar: [{what: 'ram', show: 'both'}, {what: 'disk', show: 'both'}, {what: 'gpu', show: 'both'}], bar_icon: false});
+        this._button.add_child(this._row);
 
         const item = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
         this._box = new St.BoxLayout({vertical: true, style_class: 'baa-popover', x_expand: true});
@@ -141,8 +139,27 @@ export default class BaaExtension extends Extension {
         this._button = null;
     }
 
+    _layoutBar(settings) {
+        const key = JSON.stringify([settings.bar, settings.bar_icon]);
+        if (key === this._layoutKey) return;
+        this._layoutKey = key;
+        const detach = a => a.get_parent()?.remove_child(a);
+        for (const a of [this._icon, ...Object.values(this._sections), ...Object.values(this._meters), ...Object.values(this._pcts)]) detach(a);
+        if (settings.bar_icon) this._row.add_child(this._icon);
+        let first = !settings.bar_icon;
+        for (const {what, show} of settings.bar) {
+            const section = this._sections[what];
+            if (!section) continue;
+            if (show !== 'percent') section.add_child(this._meters[what]);
+            if (show !== 'bar') section.add_child(this._pcts[what]);
+            section.set_style(`spacing: 4px; margin-left: ${first ? 0 : 9}px;`);
+            this._row.add_child(section);
+            first = false;
+        }
+    }
+
     _pctLabel() {
-        return new St.Label({text: '', style: 'margin-left: 4px;', y_align: Clutter.ActorAlign.CENTER});
+        return new St.Label({text: '', y_align: Clutter.ActorAlign.CENTER});
     }
 
     _meter() {
@@ -166,7 +183,11 @@ export default class BaaExtension extends Extension {
         m._frac = Math.min(1, Math.max(0, used));
         m._color = freePct <= settings.crit ? COLORS.critical : freePct <= settings.warn ? COLORS.tight : [0.21, 0.52, 0.89];
         m.queue_repaint();
-        if (name !== 'ram') this._pcts[name].set_text(`${Math.round(freePct)}%`);
+        if (name !== 'ram') {
+            this._pcts[name].set_text(`${Math.round(freePct)}%`);
+            const worried = freePct <= settings.warn;
+            this._pcts[name].set_style(worried ? `color: ${hex(m._color)}; font-weight: bold;` : '');
+        }
     }
 
     _send(line) {
@@ -186,11 +207,12 @@ export default class BaaExtension extends Extension {
                     const h = msg.health;
                     this._label.set_text(`${msg.free_pct}%`);
                     this._setMeter('ram', 1 - msg.free_pct / 100, msg.free_pct, msg.settings);
+                    this._layoutBar(msg.settings);
                     const d = msg.disk, g = msg.gpus?.[0];
                     this._setMeter('disk', d?.total_bytes ? 1 - d.free_bytes / d.total_bytes : null, d?.total_bytes ? 100 * d.free_bytes / d.total_bytes : 100, msg.settings);
                     this._setMeter('gpu', g?.total_bytes ? 1 - g.free_bytes / g.total_bytes : null, g?.total_bytes ? 100 * g.free_bytes / g.total_bytes : 100, msg.settings);
                     const c = COLORS[h.id];
-                    this._label.set_style('margin-left: 4px;' + (c && h.id !== 'ok' ? ` color: ${hex(c)}; font-weight: bold;` : ''));
+                    this._label.set_style(c && h.id !== 'ok' ? `color: ${hex(c)}; font-weight: bold;` : '');
                     if (this._button.menu.isOpen) this._render();
                 } else if (msg.type === 'toast') {
                     this._toast = msg.text;
@@ -245,6 +267,7 @@ export default class BaaExtension extends Extension {
         }
         this._box.destroy_all_children();
         if (!st) { this._box.add_child(this._text('starting…', 'baa-dim')); return; }
+        if (this._tab === 'settings') { this._renderSettings(st); this._renderFooter(st); return; }
         const tabs = new St.BoxLayout({style_class: 'baa-tabs', x_align: Clutter.ActorAlign.CENTER, style: 'margin-bottom: 10px;'});
         const tabList = [['memory', 'Memory'], ['disk', 'Disk']];
         if (st.gpus?.length) tabList.push(['gpu', 'GPU']);
@@ -263,6 +286,47 @@ export default class BaaExtension extends Extension {
         else if (this._tab === 'gpu') this._renderGpuTab(st);
         else this._renderMemory(st);
         this._renderFooter(st);
+    }
+
+    _renderSettings(st) {
+        const NAMES = {ram: 'Memory', disk: 'Disk', gpu: 'GPU'};
+        const MODES = ['both', 'bar', 'percent', 'off'];
+        const MODE_NAMES = {both: 'Bar + number', bar: 'Bar only', percent: 'Number only', off: 'Hidden'};
+        const head = new St.BoxLayout({style: 'spacing: 8px;'});
+        const back = new St.Button({label: '← Back', style_class: 'baa-dim', can_focus: true});
+        back.connect('clicked', () => { this._tab = 'memory'; this._render(); });
+        head.add_child(back);
+        head.add_child(this._text('Top bar', 'baa-title', {x_expand: true, x_align: Clutter.ActorAlign.CENTER}));
+        this._box.add_child(head);
+        this._box.add_child(this._text('Pick what the item in the panel shows, and in what order.', 'baa-dim', {style: 'margin-top: 6px;'}));
+
+        const rows = st.settings.bar.map(x => ({...x}));
+        for (const w of ['ram', 'disk', 'gpu']) if (!rows.some(r => r.what === w)) rows.push({what: w, show: 'off'});
+        const apply = list => {
+            const spec = list.filter(r => r.show !== 'off').map(r => `${r.what}:${r.show}`).join(',');
+            if (spec) this._send(`set bar ${spec}`);   // never send an empty bar
+        };
+        const small = (label, onClick, enabled = true) => {
+            const b = new St.Button({label, style_class: 'baa-small-btn', can_focus: true, y_align: Clutter.ActorAlign.CENTER, style: 'min-width: 0; padding: 3px 8px;'});
+            if (!enabled) b.add_style_pseudo_class('disabled');
+            b.reactive = enabled;
+            b.connect('clicked', onClick);
+            return b;
+        };
+        rows.forEach((r, i) => {
+            const line = new St.BoxLayout({style: 'spacing: 6px; margin-top: 8px;'});
+            const note = r.what === 'gpu' && !st.gpus?.length ? ' (none found)' : '';
+            line.add_child(this._text(NAMES[r.what] + note, 'baa-title', {x_expand: true, style: 'font-weight: normal; font-size: 12px;'}));
+            line.add_child(small('▲', () => { [rows[i - 1], rows[i]] = [rows[i], rows[i - 1]]; apply(rows); }, i > 0));
+            line.add_child(small('▼', () => { [rows[i + 1], rows[i]] = [rows[i], rows[i + 1]]; apply(rows); }, i < rows.length - 1));
+            line.add_child(small(MODE_NAMES[r.show], () => { r.show = MODES[(MODES.indexOf(r.show) + 1) % MODES.length]; apply(rows); }));
+            this._box.add_child(line);
+        });
+        const icon = new St.BoxLayout({style: 'spacing: 6px; margin-top: 12px;'});
+        icon.add_child(this._text('Little sheep in front', 'baa-title', {x_expand: true, style: 'font-weight: normal; font-size: 12px;'}));
+        icon.add_child(small(st.settings.bar_icon ? 'On' : 'Off', () => this._send(`set bar-icon ${st.settings.bar_icon ? 'off' : 'on'}`)));
+        this._box.add_child(icon);
+        this._box.add_child(this._text('Memory, disk and GPU turn amber and red at the same lines. Hidden items keep their warnings.', 'baa-tiny', {style: 'margin-top: 12px;'}));
     }
 
     _renderMemory(st) {
@@ -470,6 +534,9 @@ export default class BaaExtension extends Extension {
         const foot = new St.BoxLayout({style: 'margin-top: 12px; spacing: 8px;'});
         const sc = st.score;
         foot.add_child(this._text(sc.all > 0 ? `🐑 baa'd ${size(sc.today)} today · ${size(sc.all)} all time` : '🐑 nothing baa\'d yet', 'baa-dim', {x_expand: true}));
+        const gear = new St.Button({label: this._tab === 'settings' ? '' : '⚙ Top bar', style_class: 'baa-dim', can_focus: true});
+        gear.connect('clicked', () => { this._tab = 'settings'; this._render(); });
+        if (this._tab !== 'settings') foot.add_child(gear);
         const more = new St.Button({label: 'Open window', style_class: 'baa-dim', can_focus: true});
         more.connect('clicked', () => {
             this._button.menu.close();

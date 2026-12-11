@@ -1,4 +1,5 @@
 mod apply;
+mod bar;
 mod brain;
 mod service;
 mod ask;

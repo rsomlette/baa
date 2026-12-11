@@ -5,7 +5,7 @@
 //! Output, one JSON object per line: `state` (the whole picture, after every change), `notice`
 //! (something to notify), `toast` (a short confirmation), `sheared` (a free just worked).
 //! Input, one command per line: `free <id>`, `free-all`, `clean <id>`, `disk-scan [min-age-secs]`,
-//! `space`, `ask`, `set warn|crit <n>`, `set trend|muted on|off`, `tick`, `test`, `quit`.
+//! `space`, `ask`, `set warn|crit <n>`, `set trend|muted|bar-icon on|off`, `set bar ram:both,disk:bar,gpu:percent`, `tick`, `test`, `quit`.
 use crate::apply::apply_many;
 use crate::ask;
 use crate::brain::{self, Health, Notice, Policy, Settings};
@@ -29,6 +29,10 @@ pub struct Saved {
     pub crit: i32,
     pub trend: bool,
     pub muted: bool,
+    /// Top-bar layout: which resources, in what order, as a bar, a number or both.
+    pub bar: Vec<crate::bar::Slot>,
+    /// A small sheep in front of the bar item.
+    pub bar_icon: bool,
     pub freed_all: f64,
     pub freed_day: String,
     pub freed_today: f64,
@@ -39,7 +43,7 @@ pub struct Saved {
 impl Default for Saved {
     fn default() -> Self {
         let s = Settings::default();
-        Saved { warn: s.warn, crit: s.crit, trend: s.trend, muted: s.muted, freed_all: 0.0, freed_day: String::new(), freed_today: 0.0, ghost_pings: HashMap::new() }
+        Saved { warn: s.warn, crit: s.crit, trend: s.trend, muted: s.muted, bar: crate::bar::default_bar(), bar_icon: false, freed_all: 0.0, freed_day: String::new(), freed_today: 0.0, ghost_pings: HashMap::new() }
     }
 }
 
@@ -328,7 +332,7 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
             "ai": {"cli": ask::cli(&self.home).map(|c| c.name), "error": self.ai_error, "asking": self.asking, "measuring": self.measuring},
             "busy": busy,
             "score": {"today": if self.saved.freed_day == today() { self.saved.freed_today } else { 0.0 }, "all": self.saved.freed_all},
-            "settings": s,
+            "settings": {"warn": s.warn, "crit": s.crit, "trend": s.trend, "muted": s.muted, "bar": self.saved.bar, "bar_icon": self.saved.bar_icon},
         });
         self.write(v)
     }
@@ -365,6 +369,19 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
                 self.state()?
             }
             ("ask", _) => self.ask()?,
+            ("set", Some("bar")) => {
+                // The spec has no spaces, so one word is enough; a bad one leaves the layout as it was.
+                if let Some(slots) = crate::bar::parse(words.next().unwrap_or("")) {
+                    self.saved.bar = slots;
+                    save(&self.home, &self.saved);
+                }
+                self.state()?
+            }
+            ("set", Some("bar-icon")) => {
+                self.saved.bar_icon = words.next() == Some("on");
+                save(&self.home, &self.saved);
+                self.state()?
+            }
             ("set", Some(key)) => {
                 let value = words.next().unwrap_or("");
                 let mut s = self.settings();

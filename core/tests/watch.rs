@@ -100,6 +100,28 @@ fn settings_are_applied_kept_in_order_and_survive_a_restart() {
 }
 
 #[test]
+fn the_top_bar_layout_is_kept_and_a_bad_one_changes_nothing() {
+    let h = home("bar");
+    {
+        let mut w = Watch::start(&h);
+        let s = w.wait("state", |_| true);
+        assert_eq!(s["settings"]["bar"].as_array().map(|a| a.len()), Some(3), "everything shows by default");
+        w.send("set bar disk:bar,ram:percent");
+        w.send("set bar-icon on");
+        let s = w.wait("state", |s| s["settings"]["bar_icon"] == true);
+        assert_eq!(s["settings"]["bar"], serde_json::json!([{"what": "disk", "show": "bar"}, {"what": "ram", "show": "percent"}]));
+        w.send("set bar nonsense");
+        let s = w.wait("state", |_| true);
+        assert_eq!(s["settings"]["bar"].as_array().map(|a| a.len()), Some(2), "a typo leaves the layout alone");
+    }
+    let w = Watch::start(&h);
+    let s = w.wait("state", |_| true);
+    assert_eq!(s["settings"]["bar"][0]["what"], "disk");
+    assert_eq!(s["settings"]["bar_icon"], true);
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
 fn the_test_command_sends_a_notice_and_the_stream_keeps_ticking() {
     let h = home("notice");
     let mut w = Watch::start(&h);
