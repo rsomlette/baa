@@ -95,12 +95,14 @@ export default class BaaExtension extends Extension {
         this._state = null;
         this._tab = 'memory';
         this._button = new PanelMenu.Button(0.5, 'Baa', false);
-        this._label = new St.Label({text: '🐏', y_align: Clutter.ActorAlign.CENTER});
+        this._label = new St.Label({text: '…', style: 'margin-left: 5px;', y_align: Clutter.ActorAlign.CENTER});
         // Disk and GPU as two hairline meters beside the RAM number: fill = how full, colour = how worried to be.
         const row = new St.BoxLayout({y_align: Clutter.ActorAlign.CENTER});
-        this._meters = {disk: this._meter(), gpu: this._meter()};
+        this._meters = {ram: this._meter(), disk: this._meter(), gpu: this._meter()};
+        row.add_child(this._meters.ram);
         row.add_child(this._label);
-        for (const m of Object.values(this._meters)) row.add_child(m);
+        row.add_child(this._meters.disk);
+        row.add_child(this._meters.gpu);
         this._button.add_child(row);
 
         const item = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
@@ -136,7 +138,7 @@ export default class BaaExtension extends Extension {
     }
 
     _meter() {
-        const area = new St.DrawingArea({width: 5, height: 16, y_align: Clutter.ActorAlign.CENTER, style: 'margin-left: 4px;', visible: false});
+        const area = new St.DrawingArea({width: 9, height: 18, y_align: Clutter.ActorAlign.CENTER, style: 'margin-left: 5px;', visible: false});
         area._frac = 0; area._color = [0.5, 0.5, 0.5];
         area.connect('repaint', () => {
             const cr = area.get_context(), [w, h] = area.get_surface_size();
@@ -173,12 +175,13 @@ export default class BaaExtension extends Extension {
                 if (msg.type === 'state') {
                     this._state = msg;
                     const h = msg.health;
-                    this._label.set_text(h.id === 'ok' ? `🐏 ${msg.free_pct}%` : `${h.dot} ${msg.free_pct}%`);
+                    this._label.set_text(`${msg.free_pct}%`);
+                    this._setMeter('ram', 1 - msg.free_pct / 100, msg.free_pct, msg.settings);
                     const d = msg.disk, g = msg.gpus?.[0];
                     this._setMeter('disk', d?.total_bytes ? 1 - d.free_bytes / d.total_bytes : null, d?.total_bytes ? 100 * d.free_bytes / d.total_bytes : 100, msg.settings);
                     this._setMeter('gpu', g?.total_bytes ? 1 - g.free_bytes / g.total_bytes : null, g?.total_bytes ? 100 * g.free_bytes / g.total_bytes : 100, msg.settings);
                     const c = COLORS[h.id];
-                    this._label.set_style(c && h.id !== 'ok' ? `color: ${hex(c)}; font-weight: bold;` : '');
+                    this._label.set_style('margin-left: 5px;' + (c && h.id !== 'ok' ? ` color: ${hex(c)}; font-weight: bold;` : ''));
                     if (this._button.menu.isOpen) this._render();
                 } else if (msg.type === 'toast') {
                     this._toast = msg.text;
