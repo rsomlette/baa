@@ -438,7 +438,7 @@ export default class BaaExtension extends Extension {
             const running = d.scan_started ? Math.max(0, Math.round(Date.now() / 1000 - d.scan_started)) : 0;
             row.add_child(this._text(`↻ refreshing… ${running} s${d.cached ? ' · this list is from ' + ago(secs) + ', buttons wait for the new one' : ''}`, 'baa-tiny', {x_expand: true}));
         } else {
-            row.add_child(this._text(`scanned ${ago(secs)}`, 'baa-tiny', {x_expand: true}));
+            row.add_child(this._text(`scanned ${ago(secs)}${d.waiting ? ' · refresh waits until the machine is quiet' : ''}`, 'baa-tiny', {x_expand: true}));
             const again = new St.Button({label: '↻ Rescan', style_class: 'baa-tiny', can_focus: true});
             again.connect('clicked', () => this._send('disk-scan'));
             row.add_child(again);

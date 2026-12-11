@@ -600,7 +600,8 @@ class BaaWindow(Gtk.Window):
             note = f' · this list is from {ago(secs)}, buttons wait for the new one' if d.get('cached') else ''
             row.pack_start(label(f'↻ refreshing… {running} s{note}', small=True, dim=True), True, True, 0)
         else:
-            row.pack_start(label(f'scanned {ago(secs)}', small=True, dim=True), True, True, 0)
+            waiting = ' · refresh waits until the machine is quiet' if d.get('waiting') else ''
+            row.pack_start(label(f'scanned {ago(secs)}{waiting}', small=True, dim=True), True, True, 0)
             again = Gtk.Button(label='↻ Rescan')
             again.set_relief(Gtk.ReliefStyle.NONE)
             again.connect('clicked', lambda _b: self.client.send('disk-scan'))
