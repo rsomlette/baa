@@ -5,7 +5,7 @@
 //! Output, one JSON object per line: `state` (the whole picture, after every change), `notice`
 //! (something to notify), `toast` (a short confirmation), `sheared` (a free just worked).
 //! Input, one command per line: `free <id>`, `free-all`, `clean <id>`, `disk-scan [min-age-secs]`,
-//! `space`, `ask`, `set warn|crit <n>`, `set trend|muted|bar-icon on|off`, `set bar ram:both,disk:bar,gpu:percent`, `tick`, `test`, `quit`.
+//! `space`, `ask`, `set warn|crit <n>`, `set trend|muted|bar-icon on|off`, `set bar ram:both,disk:bar,gpu:percent`, `bar-ask <what you want, in words>`, `tick`, `test`, `quit`.
 use crate::apply::apply_many;
 use crate::ask;
 use crate::brain::{self, Health, Notice, Policy, Settings};
@@ -98,6 +98,7 @@ enum Msg {
     DiskDone(DiskScan),
     SpaceDone(Vec<Space>),
     AskDone(Result<Vec<Verdict>, String>),
+    BarDone(Result<String, String>),
 }
 
 struct Brain<P: Platform + Copy + Send + Sync + 'static> {
@@ -369,6 +370,15 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
                 self.state()?
             }
             ("ask", _) => self.ask()?,
+            ("bar-ask", Some(first)) => {
+                let request: String = std::iter::once(first).chain(words).collect::<Vec<_>>().join(" ").chars().take(300).collect();
+                let (tx, home) = (self.tx.clone(), self.home.clone());
+                self.toast("Asking for a layout…".into())?;
+                std::thread::spawn(move || {
+                    let _ = tx.send(Msg::BarDone(ask::ask_bar(&home, &request, Duration::from_secs(90))));
+                });
+                self.state()?
+            }
             ("set", Some("bar")) => {
                 // The spec has no spaces, so one word is enough; a bad one leaves the layout as it was.
                 if let Some(slots) = crate::bar::parse(words.next().unwrap_or("")) {
@@ -547,6 +557,20 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
                 self.space = Some(space);
                 if any && ask::cli(&self.home).is_some() {
                     return self.ask().map(|_| true);
+                }
+                self.state()?;
+            }
+            Msg::BarDone(result) => {
+                match result.map_err(|e| e).and_then(|t| crate::bar::parse_answer(&t).ok_or("couldn't read an answer, try other words".to_string())) {
+                    Ok((slots, icon)) => {
+                        self.saved.bar = slots;
+                        if let Some(on) = icon {
+                            self.saved.bar_icon = on;
+                        }
+                        save(&self.home, &self.saved);
+                        self.toast("Top bar updated".into())?;
+                    }
+                    Err(e) => self.toast(format!("Top bar unchanged: {e}"))?,
                 }
                 self.state()?;
             }

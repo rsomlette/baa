@@ -98,12 +98,11 @@ pub fn parse_answer(text: &str, home: &Path, sizes: &HashMap<String, f64>) -> Op
     )
 }
 
-pub fn ask(home: &Path, space: &[Space], timeout: Duration) -> Result<Vec<Verdict>, String> {
-    let c = cli(home).ok_or("no claude or pi CLI found")?;
-    let sizes = folders(home, space);
+/// Run the user's own CLI on one prompt and return what it printed.
+pub fn run(c: &Cli, prompt: String, timeout: Duration) -> Result<String, String> {
     let mut child = Command::new(&c.path)
         .args(&c.args)
-        .arg(prompt(home, &sizes))
+        .arg(prompt)
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -126,7 +125,29 @@ pub fn ask(home: &Path, space: &[Space], timeout: Duration) -> Result<Vec<Verdic
         }
     };
     let _ = child.wait();
+    Ok(text)
+}
+
+pub fn ask(home: &Path, space: &[Space], timeout: Duration) -> Result<Vec<Verdict>, String> {
+    let c = cli(home).ok_or("no claude or pi CLI found")?;
+    let sizes = folders(home, space);
+    let text = run(&c, prompt(home, &sizes), timeout)?;
     parse_answer(&text, home, &sizes).ok_or_else(|| format!("{} didn't answer in time, try again", c.name))
+}
+
+/// "Describe the top bar you want": only the person's own sentence is sent, nothing from the machine.
+pub fn ask_bar(home: &Path, request: &str, timeout: Duration) -> Result<String, String> {
+    let c = cli(home).ok_or("no claude or pi CLI found")?;
+    let prompt = format!(
+        "A small system monitor shows an item in the menu bar. It can show up to three resources: ram, disk, gpu. \
+         Each is drawn as: both (a little bar and a number), bar (bar only) or percent (number only). \
+         The person says what they want. Reply with ONLY these two lines and nothing else:\n\
+         bar=<resource>:<how>,<resource>:<how>   (in the order to show them; leave out what they do not want)\n\
+         icon=on|off   (a small sheep in front; off unless they ask for it)\n\n\
+         They said: {}",
+        request.replace('\n', " ")
+    );
+    run(&c, prompt, timeout)
 }
 
 #[cfg(test)]

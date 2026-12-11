@@ -30,6 +30,14 @@ pub fn parse(spec: &str) -> Option<Vec<Slot>> {
     if slots.is_empty() { None } else { Some(slots) }
 }
 
+/// Read the two lines the model was asked for. Everything goes through `parse`, so whatever else
+/// it says, only a known resource and a known way of drawing it can reach the settings.
+pub fn parse_answer(text: &str) -> Option<(Vec<Slot>, Option<bool>)> {
+    let value = |key: &str| text.lines().find_map(|l| l.trim().strip_prefix(key).map(|v| v.trim().to_string()));
+    let slots = parse(&value("bar=")?)?;
+    Some((slots, value("icon=").map(|v| v == "on")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -45,6 +53,14 @@ mod tests {
         assert_eq!(parse("off"), None);
         assert_eq!(parse(""), None);
         assert_eq!(parse("ram:off"), None);
+    }
+
+    #[test]
+    fn the_model_answer_is_read_through_the_same_filter() {
+        let (slots, icon) = parse_answer("Sure!\nbar=disk:bar, rm -rf:both,ram:percent\nicon=on\nDone.").unwrap();
+        assert_eq!(slots.iter().map(|s| s.what.as_str()).collect::<Vec<_>>(), vec!["disk", "ram"]);
+        assert_eq!(icon, Some(true));
+        assert!(parse_answer("I cannot do that").is_none());
     }
 
     #[test]

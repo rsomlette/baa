@@ -326,6 +326,14 @@ export default class BaaExtension extends Extension {
         icon.add_child(this._text('Little sheep in front', 'baa-title', {x_expand: true, style: 'font-weight: normal; font-size: 12px;'}));
         icon.add_child(small(st.settings.bar_icon ? 'On' : 'Off', () => this._send(`set bar-icon ${st.settings.bar_icon ? 'off' : 'on'}`)));
         this._box.add_child(icon);
+        this._box.add_child(this._text('Or describe it, and your own Claude sets it up (only this sentence is sent):', 'baa-dim', {style: 'margin-top: 14px;'}));
+        const entry = new St.Entry({hint_text: 'e.g. just memory and disk, numbers only', can_focus: true, style: 'margin-top: 4px;', x_expand: true});
+        entry.clutter_text.connect('activate', () => {
+            const text = entry.get_text().trim();
+            if (text) { this._send(`bar-ask ${text}`); entry.set_text(''); }
+        });
+        entry.connect('button-press-event', () => { entry.grab_key_focus(); return Clutter.EVENT_PROPAGATE; });
+        this._box.add_child(entry);
         this._box.add_child(this._text('Memory, disk and GPU turn amber and red at the same lines. Hidden items keep their warnings.', 'baa-tiny', {style: 'margin-top: 12px;'}));
     }
 
