@@ -237,7 +237,9 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
         if self.disk_scanning {
             return;
         }
-        if self.machine_busy() {
+        // While last time's list is showing, its buttons are locked until a scan finishes, so that one
+        // is not worth waiting for: it runs at idle priority anyway.
+        if self.machine_busy() && !self.cached {
             self.scan_deferred = true;
         } else {
             self.start_disk_scan();
