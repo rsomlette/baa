@@ -160,7 +160,6 @@ def tray():
         window.limits.set_visible(False)
         window.present()
         window.refresh()
-        client.send('disk-scan 900')
 
     def notify(notice):
         """A desktop notification; when it has a button, pressing it sends the command to the core."""

@@ -273,7 +273,6 @@ export default class BaaExtension extends Extension {
             const tab = new St.Button({label: title, style_class: 'baa-tab' + (this._tab === id ? ' baa-tab-on' : ''), can_focus: true});
             tab.connect('clicked', () => {
                 this._tab = id;
-                if (id === 'disk') this._send('disk-scan 900');
                 this._render();
             });
             tabs.add_child(tab);
@@ -447,10 +446,15 @@ export default class BaaExtension extends Extension {
         if (!d.scanned) {
             // Nothing to show yet: say what is happening instead of an empty tab.
             const box = new St.BoxLayout({vertical: true, x_align: Clutter.ActorAlign.CENTER, style: 'margin-top: 16px; margin-bottom: 8px;'});
-            box.add_child(this._text(d.scanning ? '🔍 scanning your disk…' : '🔍 starting the first scan…', 'baa-title', {x_align: Clutter.ActorAlign.CENTER}));
+            box.add_child(this._text(d.scanning ? '🔍 scanning your disk…' : '🔍 your disk hasn\'t been scanned yet', 'baa-title', {x_align: Clutter.ActorAlign.CENTER}));
             const usual = d.last_scan_secs ? `last time it took ${Math.round(d.last_scan_secs)} s` : 'the first one usually takes under a minute';
-            box.add_child(this._text(d.scanning ? usual : 'it begins a few seconds after Baa starts', 'baa-dim', {x_align: Clutter.ActorAlign.CENTER}));
+            box.add_child(this._text(d.scanning ? usual : 'scans only run when you ask', 'baa-dim', {x_align: Clutter.ActorAlign.CENTER}));
             box.add_child(this._text('looking for caches, old builds and what agents left behind', 'baa-tiny', {x_align: Clutter.ActorAlign.CENTER}));
+            if (!d.scanning) {
+                const go = new St.Button({label: '🔍 Scan disk', style_class: 'baa-small-btn', can_focus: true, x_align: Clutter.ActorAlign.CENTER, style: 'margin-top: 10px;'});
+                go.connect('clicked', () => this._send('disk-scan'));
+                box.add_child(go);
+            }
             this._box.add_child(box);
         } else if (!junk.length && !review.length) this._box.add_child(this._text('✨ nothing to clean up', 'baa-title', {style: 'margin-top: 12px;'}));
         if (junk.length) {
@@ -505,7 +509,7 @@ export default class BaaExtension extends Extension {
         if (d.scanning) {
             row.add_child(this._text(`↻ refreshing…${d.cached ? ' · this list is from ' + ago(secs) + ', buttons wait for the new one' : ''}`, 'baa-tiny', {x_expand: true}));
         } else {
-            row.add_child(this._text(`scanned ${ago(secs)}${d.waiting ? ' · refresh waits until the machine is quiet' : ''}`, 'baa-tiny', {x_expand: true}));
+            row.add_child(this._text(`scanned ${ago(secs)}${d.cached ? ' · buttons unlock after a rescan' : ''}`, 'baa-tiny', {x_expand: true}));
             const again = new St.Button({label: '↻ Rescan', style_class: 'baa-tiny', can_focus: true});
             again.connect('clicked', () => this._send('disk-scan'));
             row.add_child(again);

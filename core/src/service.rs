@@ -4,7 +4,7 @@
 //!
 //! Output, one JSON object per line: `state` (the whole picture, after every change), `notice`
 //! (something to notify), `toast` (a short confirmation), `sheared` (a free just worked).
-//! Input, one command per line: `free <id>`, `free-all`, `clean <id>`, `disk-scan [min-age-secs]`,
+//! Input, one command per line: `free <id>`, `free-all`, `clean <id>`, `disk-scan`,
 //! `space`, `ask`, `set warn|crit <n>`, `set trend|muted|bar-icon on|off`, `set bar ram:both,disk:bar,gpu:percent`, `bar-ask <what you want, in words>`, `tick`, `test`, `quit`.
 use crate::apply::apply_many;
 use crate::ask;
@@ -119,7 +119,6 @@ struct Brain<P: Platform + Copy + Send + Sync + 'static> {
     gpus: Vec<crate::gpu::Gpu>,
     disk: Option<DiskScan>,
     disk_scanning: bool,
-    scan_deferred: bool,
     scan_started: f64,
     scanned_at: Option<f64>,
     scan_secs: Option<f64>,
@@ -128,8 +127,6 @@ struct Brain<P: Platform + Copy + Send + Sync + 'static> {
     /// Items cleaned since the last scan began, and when. They stay out of the list even if a scan
     /// that started before the clean finishes afterwards.
     cleaned: Vec<(String, f64)>,
-    last_disk_scan: Option<f64>,
-    started: f64,
     space: Option<Vec<Space>>,
     verdicts: Option<Vec<Verdict>>,
     measuring: bool,
@@ -211,39 +208,8 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
             save(&self.home, &self.saved);
             self.notify(n)?;
         }
-        // The first disk scan waits 20 s so start-up stays light; after that, every 6 hours.
-        let due = match self.last_disk_scan {
-            // With nothing to show, scan right away; with last time's list on screen, let start-up settle first.
-            None => now - self.started > if self.disk.is_none() { 3.0 } else { 20.0 },
-            Some(t) => now - t > 6.0 * 3600.0,
-        };
-        if due || self.scan_deferred {
-            self.scan_when_quiet();
-        }
+        // Disk scans are manual: nothing here starts one.
         self.state()
-    }
-
-    /// Heavy load or tight memory: a 45 s walk of the disk would only make it worse.
-    fn machine_busy(&self) -> bool {
-        let mut load = [0f64; 1];
-        let cores = std::thread::available_parallelism().map(|n| n.get() as f64).unwrap_or(1.0);
-        let loaded = unsafe { libc::getloadavg(load.as_mut_ptr(), 1) } == 1 && load[0] > 0.4 * cores;
-        let tight = self.memory.as_ref().map(|m| m.free_percent.round() as i32 <= self.saved.warn).unwrap_or(false);
-        loaded || tight
-    }
-
-    /// Scans that nobody asked for right now wait until the machine is quiet.
-    fn scan_when_quiet(&mut self) {
-        if self.disk_scanning {
-            return;
-        }
-        // While last time's list is showing, its buttons are locked until a scan finishes, so that one
-        // is not worth waiting for: it runs at idle priority anyway.
-        if self.machine_busy() && !self.cached {
-            self.scan_deferred = true;
-        } else {
-            self.start_disk_scan();
-        }
     }
 
     fn start_disk_scan(&mut self) {
@@ -251,7 +217,6 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
             return;
         }
         self.disk_scanning = true;
-        self.scan_deferred = false;
         self.scan_started = now_secs();
         let (tx, platform, home) = (self.tx.clone(), self.platform, self.home.clone());
         let cleaned = disk::load_cleaned(&home);
@@ -314,7 +279,7 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
         let apps: Vec<Value> = self.scan.apps.iter().map(|a: &AppUsage| json!({"name": a.name, "bytes": a.bytes, "what": brain::what_is(&a.name)})).collect();
         let disk = json!({
             "path": self.home.display().to_string(), "total_bytes": self.disk_total, "free_bytes": self.disk_free,
-            "scanned": self.disk.is_some(), "scanning": self.disk_scanning, "waiting": self.scan_deferred && !self.disk_scanning, "cached": self.cached,
+            "scanned": self.disk.is_some(), "scanning": self.disk_scanning, "cached": self.cached,
             "scan_started": if self.disk_scanning { Some(self.scan_started) } else { None }, "scanned_at": self.scanned_at,
             "last_scan_secs": self.scan_secs,
             "junk": self.disk.as_ref().map(|d| d.junk.clone()).unwrap_or_default(),
@@ -353,12 +318,9 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
                 self.free(ids)?
             }
             ("clean", Some(id)) => self.clean(id.to_string())?,
-            ("disk-scan", min_age) => {
-                let age: f64 = min_age.and_then(|a| a.parse().ok()).unwrap_or(0.0);
-                if self.last_disk_scan.map(|t| now_secs() - t >= age).unwrap_or(true) {
-                    // A bare `disk-scan` is the Rescan button: someone is waiting, so run it now.
-                    if min_age.is_none() { self.start_disk_scan() } else { self.scan_when_quiet() }
-                }
+            ("disk-scan", _) => {
+                // Only ever on request: the Rescan button, or the first scan.
+                self.start_disk_scan();
                 self.state()?
             }
             ("space", _) => {
@@ -528,9 +490,6 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
                     }
                 }
                 self.toast(text)?;
-                // Rescan soon, not now: the item is already gone from the list, and several cleans
-                // in a row should cost one scan.
-                self.last_disk_scan = Some(now_secs() - 6.0 * 3600.0 + 45.0);
                 self.state()?;
             }
             Msg::DiskDone(mut scan) => {
@@ -542,7 +501,6 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
                     scan.junk.retain(|j| !self.cleaned.iter().any(|(id, _)| *id == j.id));
                     scan.reclaimable_bytes = scan.junk.iter().filter(|j| !j.review).map(|j| j.bytes).sum();
                 }
-                self.last_disk_scan = Some(now_secs());
                 if let Some(n) = self.policy.disk_low(now_secs(), self.disk_free, self.disk_total, &scan.junk) {
                     self.notify(n)?;
                 }
@@ -598,7 +556,7 @@ pub fn run<P: Platform + Copy + Send + Sync + 'static>(platform: P, home: PathBu
     let mut brain = Brain {
         platform, home, tx: tx.clone(), engine: Engine::new(), policy, saved, history: vec![], spark: vec![],
         scan: Scan { apps: vec![], findings: vec![], freeable_bytes: 0.0 }, per_min: 0.0, minutes_to_red: None, memory: None,
-        disk_free: 0.0, disk_total: 0.0, gpus: Vec::new(), disk: None, disk_scanning: false, scan_deferred: false, scan_started: 0.0, scanned_at: None, scan_secs: None, cached: false, cleaned: Vec::new(), last_disk_scan: None, started: now_secs(),
+        disk_free: 0.0, disk_total: 0.0, gpus: Vec::new(), disk: None, disk_scanning: false, scan_started: 0.0, scanned_at: None, scan_secs: None, cached: false, cleaned: Vec::new(),
         space: None, verdicts: None, measuring: false, asking: false, ai_error: None, busy: HashSet::new(), out: io::stdout(),
     };
     if let Some((at, scan)) = load_scan_cache(&brain.home) {

@@ -346,9 +346,8 @@ class BaaWindow(Gtk.Window):
             self.client.send(f'set muted {"on" if button.get_active() else "off"}')
 
     def _tab_changed(self, *_):
-        # Opening the disk tab refreshes a stale scan, like the Mac menu does.
-        if self.stack.get_visible_child_name() == 'disk':
-            self.client.send('disk-scan 900')
+        # Scans are manual: opening the disk tab never starts one.
+        pass
 
     # ---- updating -----------------------------------------------------------------------
 
@@ -556,10 +555,15 @@ class BaaWindow(Gtk.Window):
             # Nothing to show yet: say what is happening instead of an empty tab.
             usual = (f'last time it took {round(d["last_scan_secs"])} s' if d.get('last_scan_secs')
                      else 'the first one usually takes under a minute')
-            box.pack_start(label('🔍 scanning your disk…' if d['scanning'] else '🔍 starting the first scan…', bold=True, xalign=0.5), False, False, 8)
-            box.pack_start(label(usual if d['scanning'] else 'it begins a few seconds after Baa starts',
+            box.pack_start(label('🔍 scanning your disk…' if d['scanning'] else "🔍 your disk hasn't been scanned yet", bold=True, xalign=0.5), False, False, 8)
+            box.pack_start(label(usual if d['scanning'] else 'scans only run when you ask',
                                  small=True, dim=True, xalign=0.5), False, False, 0)
             box.pack_start(label('looking for caches, old builds and what agents left behind', small=True, dim=True, xalign=0.5), False, False, 0)
+            if not d['scanning']:
+                go = Gtk.Button(label='🔍 Scan disk')
+                go.set_halign(Gtk.Align.CENTER)
+                go.connect('clicked', lambda _b: self.client.send('disk-scan'))
+                box.pack_start(go, False, False, 8)
         elif not junk and not review:
             box.pack_start(label('✨ nothing to clean up', bold=True, xalign=0.5), False, False, 4)
             box.pack_start(label('no old builds or package caches piling up', small=True, dim=True, xalign=0.5), False, False, 0)
@@ -590,7 +594,7 @@ class BaaWindow(Gtk.Window):
             note = f' · this list is from {ago(secs)}, buttons wait for the new one' if d.get('cached') else ''
             row.pack_start(label(f'↻ refreshing…{note}', small=True, dim=True), True, True, 0)
         else:
-            waiting = ' · refresh waits until the machine is quiet' if d.get('waiting') else ''
+            waiting = ' · buttons unlock after a rescan' if d.get('cached') else ''
             row.pack_start(label(f'scanned {ago(secs)}{waiting}', small=True, dim=True), True, True, 0)
             again = Gtk.Button(label='↻ Rescan')
             again.set_relief(Gtk.ReliefStyle.NONE)

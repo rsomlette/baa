@@ -122,6 +122,21 @@ fn the_top_bar_layout_is_kept_and_a_bad_one_changes_nothing() {
 }
 
 #[test]
+fn the_disk_is_never_scanned_unless_asked() {
+    let h = home("manual-scan");
+    let mut w = Watch::start(&h);
+    w.wait("state", |_| true);
+    for _ in 0..3 {
+        w.send("tick");
+    }
+    let s = w.wait("state", |_| true);
+    assert_eq!((s["disk"]["scanning"].as_bool(), s["disk"]["scanned"].as_bool()), (Some(false), Some(false)));
+    w.send("disk-scan");
+    w.wait("state", |s| s["disk"]["scanning"] == true || s["disk"]["scanned"] == true);
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
 fn the_test_command_sends_a_notice_and_the_stream_keeps_ticking() {
     let h = home("notice");
     let mut w = Watch::start(&h);
