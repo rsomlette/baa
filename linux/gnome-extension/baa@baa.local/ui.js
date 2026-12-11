@@ -146,7 +146,7 @@ export default class BaaExtension extends Extension {
     }
 
     _meter() {
-        const area = new St.DrawingArea({width: 9, height: 18, y_align: Clutter.ActorAlign.CENTER, visible: false});
+        const area = new St.DrawingArea({width: 9, height: 18, y_align: Clutter.ActorAlign.CENTER});
         area._frac = 0; area._color = [0.5, 0.5, 0.5];
         area.connect('repaint', () => {
             const cr = area.get_context(), [w, h] = area.get_surface_size();
