@@ -9,6 +9,7 @@ mod gpu;
 mod model;
 mod platform;
 mod trash;
+mod walk;
 
 use model::{level_for, Finding, Kind, Process, Scan, Status};
 use platform::Platform;
@@ -32,7 +33,7 @@ fn now_secs() -> f64 {
 }
 
 fn scan(platform: &impl Platform) -> std::io::Result<Scan> {
-    let me = unsafe { libc::getuid() };
+    let me = platform::current_uid();
     engine::Engine::new().scan(platform, now_secs(), me, std::process::id())
 }
 
@@ -73,7 +74,7 @@ fn print_scan(s: &Scan) {
 }
 
 fn home_dir() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+    platform::home_dir()
 }
 
 fn disk_scanner<'a>(platform: &'a dyn Platform, home: &PathBuf) -> disk::Scanner<'a> {
@@ -104,7 +105,7 @@ fn main() -> ExitCode {
     let platform = platform::current();
     let result: std::io::Result<()> = match args.first().map(String::as_str) {
         Some("status") => {
-            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+            let home = home_dir();
             status(&platform, &home).map(|s| {
                 if json {
                     println!("{}", serde_json::to_string_pretty(&s).expect("status is serializable"));

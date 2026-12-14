@@ -2,6 +2,7 @@
 //! Rules, ranking and output live outside this folder and are written once.
 use crate::model::{percent, Disk, Memory, Process};
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
 use std::ffi::CString;
 use std::io;
 use std::path::Path;
@@ -12,6 +13,9 @@ mod linux;
 pub(crate) mod lsof;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(windows)]
+mod windows;
+pub(crate) mod winparse;
 
 /// `sysctl -n vm.swapusage` prints `total = 2048.00M  used = 1024.50M  free = 1023.50M  (encrypted)`.
 #[allow(dead_code)] // parsed on every OS so its test runs everywhere; only macOS calls it
@@ -68,6 +72,11 @@ pub fn start_time(pid: u32) -> Option<u64> {
     macos::start_time(pid)
 }
 
+#[cfg(windows)]
+pub fn start_time(pid: u32) -> Option<u64> {
+    windows::start_time(pid)
+}
+
 /// `/proc/<pid>/stat`: state is the first field after the `)` closing the name, start time
 /// (clock ticks since boot) the 20th. A zombie (`Z`) or dead (`X`) process has no start time.
 #[allow(dead_code)] // parsed on every OS so its test runs everywhere; only Linux calls it
@@ -90,9 +99,69 @@ pub fn current() -> impl Platform + Copy + Send + Sync + 'static {
     macos::MacOs
 }
 
+#[cfg(windows)]
+pub fn current() -> impl Platform + Copy + Send + Sync + 'static {
+    windows::Windows
+}
+
+/// The id processes are matched against to find "mine". Windows only lists processes this user may
+/// open, so every id is the same there.
+pub fn current_uid() -> u32 {
+    #[cfg(unix)]
+    return unsafe { libc::getuid() };
+    #[cfg(windows)]
+    return 0;
+}
+
+/// The user's home folder.
+pub fn home_dir() -> std::path::PathBuf {
+    #[cfg(unix)]
+    return std::env::var_os("HOME").map(Into::into).unwrap_or_else(|| "/".into());
+    #[cfg(windows)]
+    return std::env::var_os("USERPROFILE").map(Into::into).unwrap_or_else(|| "C:\\".into());
+}
+
+/// Ask a process to stop (SIGTERM; `taskkill` on Windows).
+pub fn ask_to_stop(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+    #[cfg(windows)]
+    windows::terminate(pid);
+}
+
+/// Stop a process that ignored the request (SIGKILL; TerminateProcess on Windows).
+pub fn force_stop(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    windows::kill(pid);
+}
+
+/// Can `p` be run? Unix: any execute bit. Windows: a file with an executable extension.
+pub fn is_executable(p: &Path) -> bool {
+    #[cfg(unix)]
+    return p.is_file() && p.metadata().map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0).unwrap_or(false);
+    #[cfg(windows)]
+    return p.is_file() && p.extension().and_then(|e| e.to_str()).map(|e| ["exe", "cmd", "bat", "com"].contains(&e.to_ascii_lowercase().as_str())).unwrap_or(false);
+}
+
+/// Is `p` owned by the current user? Windows folders under the user's profile are, and the
+/// callers only look inside it.
+pub fn owned_by_me(p: &Path) -> bool {
+    #[cfg(unix)]
+    return p.metadata().map(|m| std::os::unix::fs::MetadataExt::uid(&m) == current_uid()).unwrap_or(false);
+    #[cfg(windows)]
+    return p.exists();
+}
+
 /// Free space on the filesystem holding `path`. statvfs behaves the same on Linux and macOS,
 /// so this is shared instead of being part of the trait; on macOS the space the system can
 /// reclaim on demand is added, as Finder counts it.
+#[cfg(unix)]
 pub fn disk(path: &Path) -> io::Result<Disk> {
     let c_path = CString::new(path.to_string_lossy().as_bytes())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -111,6 +180,18 @@ pub fn disk(path: &Path) -> io::Result<Disk> {
         available_bytes: available,
         free_percent: percent(available, total),
     })
+}
+
+#[cfg(windows)]
+pub fn disk(path: &Path) -> io::Result<Disk> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let (mut available, mut total, mut free) = (0u64, 0u64, 0u64);
+    if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut free) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Disk { path: path.display().to_string(), total_bytes: total, available_bytes: available, free_percent: percent(available, total) })
 }
 
 #[cfg(test)]

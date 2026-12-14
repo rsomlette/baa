@@ -15,12 +15,16 @@ pub struct Cli {
     pub args: Vec<&'static str>,
 }
 
-/// First executable called `name` in the usual places, then on PATH.
+/// First executable called `name` in the usual places, then on PATH. On Windows a tool is
+/// `claude.exe` or `claude.cmd`.
 fn find(name: &str, home: &Path) -> Option<PathBuf> {
-    let usual = ["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from).into_iter().chain([home.join(".local/bin"), home.join(".claude/local")]);
-    let on_path = std::env::var("PATH").unwrap_or_default();
-    let on_path: Vec<PathBuf> = on_path.split(':').filter(|d| !d.is_empty()).map(PathBuf::from).collect();
-    usual.chain(on_path).map(|d| d.join(name)).find(|p| p.is_file())
+    let usual = ["/opt/homebrew/bin", "/usr/local/bin"]
+        .map(PathBuf::from)
+        .into_iter()
+        .chain([home.join(".local/bin"), home.join(".claude/local"), home.join("AppData/Roaming/npm")]);
+    let on_path: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).filter(|d| !d.as_os_str().is_empty()).collect();
+    let names: Vec<String> = if cfg!(windows) { ["", ".exe", ".cmd"].iter().map(|e| format!("{name}{e}")).collect() } else { vec![name.to_string()] };
+    usual.chain(on_path).flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| p.is_file())
 }
 
 pub fn cli(home: &Path) -> Option<Cli> {
@@ -41,6 +45,19 @@ pub fn folders(home: &Path, space: &[Space]) -> HashMap<String, f64> {
         if !(rel.starts_with("Library/") || rel.starts_with('.')) {
             continue;
         }
+        #[cfg(windows)]
+        {
+            // No `du` here: list the folder's children and size each one.
+            if let Ok(rd) = std::fs::read_dir(&d.path) {
+                for e in rd.flatten() {
+                    let bytes = crate::walk::size(&e.path());
+                    if bytes >= 1_000_000_000 {
+                        out.insert(e.path().display().to_string(), bytes as f64);
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
         if let Ok(o) = Command::new("du").args(["-kx", "-d", "2", &d.path]).output() {
             for l in String::from_utf8_lossy(&o.stdout).lines() {
                 let mut f = l.splitn(2, '\t');

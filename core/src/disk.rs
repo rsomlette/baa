@@ -33,6 +33,7 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
 /// folder: Music, Photos Library and TV are privacy-protected and cannot be read, yet every
 /// match elsewhere was still printed. Only for listing; a "nothing found" check stays on `run`,
 /// where an error must not read as "nothing changed".
+#[cfg_attr(windows, allow(dead_code))]
 fn find_paths(args: &[&str]) -> String {
     Command::new("find").args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
 }
@@ -43,15 +44,20 @@ pub fn du(paths: &[PathBuf]) -> u64 {
     if existing.is_empty() {
         return 0;
     }
-    let mut cmd = Command::new("du");
-    cmd.arg("-sk").args(existing);
-    let Ok(out) = cmd.output() else { return 0 };
-    // du exits non-zero on unreadable subfolders but still prints sizes, so read stdout regardless.
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.split('\t').next()?.parse::<u64>().ok())
-        .sum::<u64>()
-        * 1024
+    #[cfg(windows)]
+    return existing.iter().map(|p| crate::walk::size(p)).sum();
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new("du");
+        cmd.arg("-sk").args(existing);
+        let Ok(out) = cmd.output() else { return 0 };
+        // du exits non-zero on unreadable subfolders but still prints sizes, so read stdout regardless.
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.split('\t').next()?.parse::<u64>().ok())
+            .sum::<u64>()
+            * 1024
+    }
 }
 
 fn modified(p: &Path) -> SystemTime {
@@ -137,10 +143,15 @@ fn hash(s: &str) -> String {
 }
 
 fn which(name: &str, extra: &[&str]) -> Option<String> {
-    for dir in std::env::var("PATH").unwrap_or_default().split(':').filter(|d| !d.is_empty()).chain(extra.iter().copied()) {
-        let p = Path::new(dir).join(name);
-        if p.is_file() && p.metadata().map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0).unwrap_or(false) {
-            return Some(p.to_string_lossy().into_owned());
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).map(|d| d.to_string_lossy().into_owned()).filter(|d| !d.is_empty()).chain(extra.iter().map(|d| d.to_string()))
+    {
+        // On Windows a tool is `npm.cmd` or `git.exe`, not the bare name.
+        let candidates: &[&str] = if cfg!(windows) { &["", ".exe", ".cmd", ".bat"] } else { &[""] };
+        for ext in candidates {
+            let p = Path::new(&dir).join(format!("{name}{ext}"));
+            if crate::platform::is_executable(&p) {
+                return Some(p.to_string_lossy().into_owned());
+            }
         }
     }
     None
@@ -158,6 +169,15 @@ pub struct Scanner<'a> {
 impl Scanner<'_> {
     fn h(&self, p: &str) -> PathBuf {
         self.home.join(p)
+    }
+
+    /// `%LOCALAPPDATA%` on Windows, where most per-user caches live.
+    fn local(&self, p: &str) -> PathBuf {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| self.h("AppData/Local")).join(p)
+    }
+
+    fn win(&self) -> bool {
+        cfg!(windows)
     }
 
     fn mac(&self) -> bool {
@@ -216,10 +236,11 @@ impl Scanner<'_> {
         self.add(&mut out, "gradle", "🐘", "Gradle caches", "re-download on your next Android build".into(),
             vec![self.h(".gradle/caches"), self.h(".gradle/daemon"), self.h(".gradle/wrapper/dists")], None);
         self.add(&mut out, "js", "📦", "npm / yarn / bun caches", "re-download next time you install".into(),
-            vec![self.h(".npm/_cacache"), if mac { self.h("Library/Caches/Yarn") } else { self.h(".cache/yarn") }, self.h(".bun/install/cache")], None);
+            vec![if self.win() { self.local("npm-cache") } else { self.h(".npm/_cacache") },
+                 if mac { self.h("Library/Caches/Yarn") } else if self.win() { self.local("Yarn/Cache") } else { self.h(".cache/yarn") }, self.h(".bun/install/cache")], None);
         self.add(&mut out, "python", "🐍", "pip / uv caches", "re-download next time you install".into(),
-            vec![if mac { self.h("Library/Caches/pip") } else { self.h(".cache/pip") }, self.h(".cache/uv")], None);
-        let c = |name: &str| if mac { self.h(&format!("Library/Caches/{name}")) } else { self.h(&format!(".cache/{name}")) };
+            if self.win() { vec![self.local("pip/Cache"), self.local("uv/cache")] } else { vec![if mac { self.h("Library/Caches/pip") } else { self.h(".cache/pip") }, self.h(".cache/uv")] }, None);
+        let c = |name: &str| if mac { self.h(&format!("Library/Caches/{name}")) } else if self.win() { self.local(name) } else { self.h(&format!(".cache/{name}")) };
         self.add(&mut out, "brew", "🍺", "Homebrew / CocoaPods / SwiftPM caches", "old downloads".into(),
             vec![c("Homebrew"), c("CocoaPods"), c("org.swift.swiftpm")], None);
         self.add(&mut out, "test-browsers", "🧪", "Test browsers (Playwright / Puppeteer)", "reinstall with npx playwright install".into(),
@@ -243,14 +264,14 @@ impl Scanner<'_> {
         }
 
         // Installers sitting in Downloads for over a week.
-        let exts: &[&str] = if mac { &["dmg", "pkg", "iso"] } else { &["iso", "deb", "rpm", "appimage"] };
+        let exts: &[&str] = if mac { &["dmg", "pkg", "iso"] } else if self.win() { &["exe", "msi", "iso"] } else { &["iso", "deb", "rpm", "appimage"] };
         let installers: Vec<PathBuf> = children(&self.h("Downloads"))
             .into_iter()
             .filter(|p| {
                 p.extension().map(|e| exts.contains(&e.to_string_lossy().to_lowercase().as_str())).unwrap_or(false) && older_than(p, 7, self.now)
             })
             .collect();
-        let kinds = if mac { ".dmg / .pkg" } else { ".deb / .AppImage / .iso" };
+        let kinds = if mac { ".dmg / .pkg" } else if self.win() { ".exe / .msi / .iso" } else { ".deb / .AppImage / .iso" };
         self.add(&mut out, "installers", "💿", "Old installers in Downloads", format!("{} {kinds} files, older than a week", installers.len()), installers, None);
 
         // node_modules, and Rust build output, in projects nobody has touched in a month.
@@ -293,10 +314,15 @@ impl Scanner<'_> {
 
     /// Folders called `name` (with `marker` next to them if given) inside projects untouched for 30 days.
     fn project_dirs(&self, name: &str, marker: Option<&str>) -> Vec<PathBuf> {
-        let lib = self.h("Library");
-        let found = find_paths(&[&self.home.to_string_lossy(), "-maxdepth", "5", "(", "-path", &lib.to_string_lossy(), "-o", "-name", ".*", ")", "-prune",
-            "-o", "-type", "d", "-name", name, "-print", "-prune"]);
-        found.lines().map(PathBuf::from).filter(|dir| {
+        #[cfg(windows)]
+        let found: Vec<PathBuf> = crate::walk::named_dirs(&self.home, name, 5, &["AppData"]);
+        #[cfg(not(windows))]
+        let found: Vec<PathBuf> = {
+            let lib = self.h("Library");
+            find_paths(&[&self.home.to_string_lossy(), "-maxdepth", "5", "(", "-path", &lib.to_string_lossy(), "-o", "-name", ".*", ")", "-prune",
+                "-o", "-type", "d", "-name", name, "-print", "-prune"]).lines().map(PathBuf::from).collect()
+        };
+        found.into_iter().filter(|dir| {
             let project = dir.parent().unwrap_or(dir);
             if let Some(m) = marker {
                 if !project.join(m).exists() {
@@ -404,7 +430,7 @@ impl Scanner<'_> {
                             continue;
                         }
                         // git prints resolved paths (/private/var/… on a Mac), so compare against the resolved home.
-                        let managed = wt.starts_with(&worktrees_root) || wt.components().any(|c| c.as_os_str() == ".claude") && wt.to_string_lossy().contains("/.claude/worktrees/");
+                        let managed = wt.starts_with(&worktrees_root) || wt.components().any(|c| c.as_os_str() == ".claude") && wt.to_string_lossy().replace('\\', "/").contains("/.claude/worktrees/");
                         if !managed || in_use(&wt) || !untouched(&wt, 3) {
                             continue;
                         }
@@ -434,7 +460,7 @@ impl Scanner<'_> {
         }
 
         // Scratch folders of agent sessions.
-        if let Ok(rd) = fs::read_dir("/tmp") {
+        if let Ok(rd) = fs::read_dir(if self.win() { std::env::temp_dir() } else { PathBuf::from("/tmp") }) {
             for e in rd.flatten() {
                 let p = e.path();
                 let name = e.file_name().to_string_lossy().into_owned();
@@ -451,7 +477,7 @@ impl Scanner<'_> {
                 let idle = idle_days(&p, self.now).unwrap_or(2);
                 out.push(Junk {
                     id: format!("leftover-{}", hash(&p.to_string_lossy())), icon: "🗂".into(), title: format!("Agent scratch folder {name}"),
-                    detail: format!("in /tmp · {} idle", span(idle)), bytes: bytes as f64,
+                    detail: format!("in {} · {} idle", if self.win() { "Temp" } else { "/tmp" }, span(idle)), bytes: bytes as f64,
                     fix: Fix::Trash(vec![p.to_string_lossy().into_owned()]), blocked_by: None, pingable: false, review: true, idle_days: Some(idle),
                 });
             }
@@ -494,8 +520,8 @@ impl Scanner<'_> {
 
     /// Biggest folders in the home directory, with the cache-like containers split into their children.
     pub fn space(&self) -> Vec<Space> {
-        let containers: &[&str] = if self.mac() { &["Library"] } else { &[".cache", ".local/share"] };
-        let skip_top: Vec<&str> = if self.mac() { vec!["Library", ".Trash"] } else { vec![".local"] };
+        let containers: &[&str] = if self.mac() { &["Library"] } else if self.win() { &["AppData/Local", "AppData/Roaming"] } else { &[".cache", ".local/share"] };
+        let skip_top: Vec<&str> = if self.mac() { vec!["Library", ".Trash"] } else if self.win() { vec!["AppData"] } else { vec![".local"] };
         let mut dirs: Vec<PathBuf> = Vec::new();
         if let Ok(rd) = fs::read_dir(&self.home) {
             for e in rd.flatten() {
@@ -517,14 +543,24 @@ impl Scanner<'_> {
         if dirs.is_empty() {
             return out;
         }
-        let mut cmd = Command::new("du");
-        cmd.arg("-skx").args(&dirs);
-        if let Ok(o) = cmd.output() {
-            for l in String::from_utf8_lossy(&o.stdout).lines() {
-                let mut f = l.splitn(2, '\t');
-                if let (Some(kb), Some(path)) = (f.next().and_then(|k| k.parse::<u64>().ok()), f.next()) {
-                    if kb * 1024 >= self.opts.min_space {
-                        out.push(Space { path: path.to_string(), bytes: (kb * 1024) as f64 });
+        #[cfg(windows)]
+        for d in &dirs {
+            let bytes = crate::walk::size(d);
+            if bytes >= self.opts.min_space {
+                out.push(Space { path: d.display().to_string(), bytes: bytes as f64 });
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = Command::new("du");
+            cmd.arg("-skx").args(&dirs);
+            if let Ok(o) = cmd.output() {
+                for l in String::from_utf8_lossy(&o.stdout).lines() {
+                    let mut f = l.splitn(2, '\t');
+                    if let (Some(kb), Some(path)) = (f.next().and_then(|k| k.parse::<u64>().ok()), f.next()) {
+                        if kb * 1024 >= self.opts.min_space {
+                            out.push(Space { path: path.to_string(), bytes: (kb * 1024) as f64 });
+                        }
                     }
                 }
             }
@@ -535,8 +571,7 @@ impl Scanner<'_> {
 }
 
 fn owned_by_me(p: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    p.metadata().map(|m| m.uid() == unsafe { libc::getuid() }).unwrap_or(false)
+    crate::platform::owned_by_me(p)
 }
 
 /// Compare dotted versions numerically: "17.10" > "17.2".
@@ -680,6 +715,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn node_modules_are_found_even_when_a_folder_cannot_be_read() {
         use std::os::unix::fs::PermissionsExt;
         let h = home("nm-locked");

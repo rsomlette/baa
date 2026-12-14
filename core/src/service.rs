@@ -171,7 +171,7 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
     }
 
     fn me(&self) -> u32 {
-        unsafe { libc::getuid() }
+        platform::current_uid()
     }
 
     fn scan_now(&mut self) -> Option<Scan> {
@@ -585,9 +585,12 @@ pub fn run<P: Platform + Copy + Send + Sync + 'static>(platform: P, home: PathBu
     let ticker = tx.clone();
     // If whoever started us dies without closing our stdin (a killed tray can leave the pipe open in
     // a child it spawned), the parent changes. Quit then, instead of running forever unseen.
+    #[cfg(unix)]
     let parent = unsafe { libc::getppid() };
     std::thread::spawn(move || loop {
         std::thread::sleep(interval);
+        // Windows has no such check (a child keeps its dead parent's pid); a closed stdin ends it there.
+        #[cfg(unix)]
         if unsafe { libc::getppid() } != parent {
             let _ = ticker.send(Msg::Cmd("quit".into()));
             break;
@@ -626,5 +629,10 @@ fn lower_priority() {
     #[cfg(target_os = "macos")]
     unsafe {
         libc::setpriority(libc::PRIO_DARWIN_THREAD, 0, libc::PRIO_DARWIN_BG);
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN); // lowers CPU and I/O priority
     }
 }

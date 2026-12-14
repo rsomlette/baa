@@ -1,10 +1,13 @@
-//! Moving things to the Trash, the same way on both systems: Linux follows the freedesktop
+//! Moving things to the Trash, the same way on every system (Windows: the Recycle Bin): Linux follows the freedesktop
 //! layout (`files/` plus a `.trashinfo` so file managers can restore), macOS uses `~/.Trash`.
+#[cfg(unix)]
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 
+#[cfg(unix)]
 fn unique(dir: &Path, name: &str) -> PathBuf {
     let mut candidate = dir.join(name);
     let mut n = 2;
@@ -15,6 +18,7 @@ fn unique(dir: &Path, name: &str) -> PathBuf {
     candidate
 }
 
+#[cfg(unix)]
 /// Rename, or copy then remove when the item lives on another filesystem (`/tmp`).
 fn relocate(from: &Path, to: &Path) -> io::Result<()> {
     match fs::rename(from, to) {
@@ -32,6 +36,7 @@ fn relocate(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn percent_encode(path: &str) -> String {
     let mut out = String::new();
     for b in path.bytes() {
@@ -44,6 +49,7 @@ fn percent_encode(path: &str) -> String {
     out
 }
 
+#[cfg(unix)]
 pub(crate) fn local_timestamp() -> String {
     unsafe {
         let now = libc::time(std::ptr::null_mut());
@@ -56,6 +62,7 @@ pub(crate) fn local_timestamp() -> String {
     }
 }
 
+#[cfg(unix)]
 /// Trash `path` into the trash under `home`. Returns where it went.
 pub fn trash(home: &Path, path: &Path) -> io::Result<PathBuf> {
     let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
@@ -86,6 +93,7 @@ pub fn trash(home: &Path, path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,4 +141,32 @@ mod tests {
         assert!(trash(&home, &home.join("nope")).is_err());
         let _ = fs::remove_dir_all(&home);
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn local_timestamp() -> String {
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    let mut t = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut t) };
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+}
+
+/// Send `path` to the Recycle Bin, so it can be restored from Explorer. Returns the path it had.
+#[cfg(windows)]
+pub fn trash(_home: &Path, path: &Path) -> io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW};
+    path.symlink_metadata()?; // must exist
+    // SHFileOperation wants a double-NUL terminated list and absolute paths.
+    let absolute = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir()?.join(path) };
+    let from: Vec<u16> = absolute.as_os_str().encode_wide().chain([0, 0]).collect();
+    let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.as_ptr();
+    op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as u16;
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code != 0 || op.fAnyOperationsAborted != 0 {
+        return Err(io::Error::other(format!("the Recycle Bin refused it (code {code})")));
+    }
+    Ok(absolute)
 }

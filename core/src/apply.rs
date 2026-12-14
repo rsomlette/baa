@@ -15,7 +15,7 @@ pub fn apply(platform: &dyn Platform, fix: &Fix, own_pid: u32, grace: Duration) 
         }
         Fix::Quit(app) => platform.quit_app(app),
         Fix::Trash(paths) => {
-            let home = std::env::var_os("HOME").map(std::path::PathBuf::from).ok_or_else(|| io::Error::other("HOME is not set"))?;
+            let home = crate::platform::home_dir();
             for p in paths {
                 match crate::trash::trash(&home, std::path::Path::new(p)) {
                     Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -47,7 +47,7 @@ type Asked = (u32, u64);
 fn terminate(platform: &dyn Platform, targets: &[u32]) -> Vec<Asked> {
     let asked: Vec<Asked> = targets.iter().filter_map(|&pid| Some((pid, platform.start_time(pid)?))).collect();
     for (pid, _) in asked.iter().rev() {
-        unsafe { libc::kill(*pid as libc::pid_t, libc::SIGTERM) };
+        crate::platform::ask_to_stop(*pid);
     }
     asked
 }
@@ -58,7 +58,7 @@ fn terminate(platform: &dyn Platform, targets: &[u32]) -> Vec<Asked> {
 fn escalate(platform: &dyn Platform, asked: &[Asked]) {
     for &(pid, started) in asked {
         if platform.start_time(pid) == Some(started) {
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            crate::platform::force_stop(pid);
         }
     }
 }
@@ -89,7 +89,7 @@ pub fn apply_many(platform: &dyn Platform, fixes: &[&Fix], own_pid: u32, grace: 
     first_error.map_or(Ok(()), Err)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::model::Memory;
