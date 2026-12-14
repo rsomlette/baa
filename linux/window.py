@@ -481,6 +481,10 @@ class BaaWindow(Gtk.Window):
                                           'tight' if free_pct < self.state['settings']['warn'] else 'ok')
         bar.set_fraction(1 - free_pct / 100)
         box.pack_start(bar, False, False, 0)
+        graph = Spark()
+        level = 'critical' if free_pct < self.state['settings']['crit'] else 'tight' if free_pct < self.state['settings']['warn'] else 'ok'
+        graph.update(gpu.get('spark') or [], COLORS.get(level, COLORS['ok']), None)
+        box.pack_start(graph, False, False, 4)
         if not gpu['processes']:
             box.pack_start(label('nothing is using it right now', small=True, dim=True), False, False, 0)
         for proc in gpu['processes'][:8]:

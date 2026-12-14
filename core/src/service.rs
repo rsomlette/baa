@@ -110,6 +110,8 @@ struct Brain<P: Platform + Copy + Send + Sync + 'static> {
     saved: Saved,
     history: Vec<(f64, i32)>,
     spark: Vec<i32>,
+    /// Free VRAM % per GPU over the last half hour, same length as the RAM one.
+    gpu_spark: HashMap<String, Vec<i32>>,
     scan: Scan,
     per_min: f64,
     minutes_to_red: Option<f64>,
@@ -155,6 +157,15 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
         self.write(v)
     }
 
+    fn gpus_json(&self) -> Value {
+        let mut v = serde_json::to_value(&self.gpus).unwrap_or(Value::Null);
+        for g in v.as_array_mut().into_iter().flatten() {
+            let uuid = g["uuid"].as_str().unwrap_or("").to_string();
+            g["spark"] = json!(self.gpu_spark.get(&uuid).cloned().unwrap_or_default());
+        }
+        v
+    }
+
     fn toast(&mut self, text: String) -> io::Result<()> {
         self.write(json!({"type": "toast", "text": text}))
     }
@@ -187,6 +198,13 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
         }
         self.gpus = self.platform.gpus();
         let (warn, crit) = (self.saved.warn, self.saved.crit);
+        for g in &self.gpus {
+            let hist = self.gpu_spark.entry(g.uuid.clone()).or_default();
+            hist.push(g.free_percent().round() as i32);
+            if hist.len() > 180 {
+                hist.remove(0);
+            }
+        }
         for g in self.gpus.clone() {
             if let Some(n) = self.policy.gpu_low(now, &g, warn, crit) {
                 self.notify(n)?;
@@ -295,7 +313,7 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
             "per_min": self.per_min, "minutes_to_red": self.minutes_to_red, "spark": self.spark,
             "apps": apps, "groups": self.groups(),
             "findings": self.scan.findings.iter().map(Self::finding_json).collect::<Vec<_>>(),
-            "freeable_bytes": self.scan.freeable_bytes, "disk": disk, "gpus": self.gpus,
+            "freeable_bytes": self.scan.freeable_bytes, "disk": disk, "gpus": self.gpus_json(),
             "space": self.space, "verdicts": self.verdicts,
             "ai": {"cli": ask::cli(&self.home).map(|c| c.name), "error": self.ai_error, "asking": self.asking, "measuring": self.measuring},
             "busy": busy,
@@ -554,7 +572,7 @@ pub fn run<P: Platform + Copy + Send + Sync + 'static>(platform: P, home: PathBu
     let mut policy = Policy::default();
     policy.ghost_pings = saved.ghost_pings.clone();
     let mut brain = Brain {
-        platform, home, tx: tx.clone(), engine: Engine::new(), policy, saved, history: vec![], spark: vec![],
+        platform, home, tx: tx.clone(), engine: Engine::new(), policy, saved, history: vec![], spark: vec![], gpu_spark: HashMap::new(),
         scan: Scan { apps: vec![], findings: vec![], freeable_bytes: 0.0 }, per_min: 0.0, minutes_to_red: None, memory: None,
         disk_free: 0.0, disk_total: 0.0, gpus: Vec::new(), disk: None, disk_scanning: false, scan_started: 0.0, scanned_at: None, scan_secs: None, cached: false, cleaned: Vec::new(),
         space: None, verdicts: None, measuring: false, asking: false, ai_error: None, busy: HashSet::new(), out: io::stdout(),

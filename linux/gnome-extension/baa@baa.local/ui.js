@@ -412,6 +412,11 @@ export default class BaaExtension extends Extension {
             info.add_child(this._text(gpu.name, 'baa-dim', {x_expand: true}));
             info.add_child(this._text(`${size(used)} used of ${size(gpu.total_bytes)}`, 'baa-dim'));
             this._box.add_child(info);
+            const hist = gpu.spark ?? [];
+            const spark = new St.DrawingArea({height: 30, x_expand: true, style: 'margin-top: 8px;'});
+            spark.connect('repaint', a => drawSpark(a, hist, color, null));
+            this._box.add_child(spark);
+            this._box.add_child(this._text(`last ${Math.max(1, Math.floor(hist.length / 6))} min`, 'baa-tiny', {x_align: Clutter.ActorAlign.END}));
             const sec = new St.BoxLayout({style: 'margin-top: 12px;'});
             sec.add_child(this._text('USING THE MOST', 'baa-section', {x_expand: true}));
             this._box.add_child(sec);
