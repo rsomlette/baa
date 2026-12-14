@@ -3,6 +3,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import St from 'gi://St';
 import Clutter from 'gi://Clutter';
+import Pango from 'gi://Pango';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
@@ -109,7 +110,7 @@ export default class BaaExtension extends Extension {
 
         const item = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
         this._box = new St.BoxLayout({vertical: true, style_class: 'baa-popover', x_expand: true});
-        const scroll = new St.ScrollView({style: 'max-height: 640px;', hscrollbar_policy: St.PolicyType.NEVER,
+        const scroll = new St.ScrollView({style: 'width: 376px; max-height: 640px;', hscrollbar_policy: St.PolicyType.NEVER,
             vscrollbar_policy: St.PolicyType.AUTOMATIC, overlay_scrollbars: true, x_expand: true});
         scroll.set_child(this._box);
         item.add_child(scroll);
@@ -255,8 +256,11 @@ export default class BaaExtension extends Extension {
         }
     }
 
+    // Every label wraps, so a long line (a headline, a worktree path) can never make the popover wider.
     _text(text, cls, extra = {}) {
-        return new St.Label({text, style_class: cls, y_align: Clutter.ActorAlign.CENTER, ...extra});
+        const label = new St.Label({text, style_class: cls, y_align: Clutter.ActorAlign.CENTER, ...extra});
+        label.clutter_text.set({line_wrap: true, line_wrap_mode: Pango.WrapMode.WORD_CHAR, ellipsize: Pango.EllipsizeMode.NONE});
+        return label;
     }
 
     _render() {
@@ -341,7 +345,7 @@ export default class BaaExtension extends Extension {
         const sheep = new St.DrawingArea({width: 86, height: 68});
         sheep.connect('repaint', a => drawSheep(a, woolFor(st.free_pct)));
         top.add_child(sheep);
-        const text = new St.BoxLayout({vertical: true, y_align: Clutter.ActorAlign.CENTER});
+        const text = new St.BoxLayout({vertical: true, y_align: Clutter.ActorAlign.CENTER, x_expand: true});
         const big = new St.BoxLayout();
         big.add_child(this._text(`${st.free_pct}`, 'baa-big'));
         big.add_child(this._text(' % RAM free', 'baa-dim'));
