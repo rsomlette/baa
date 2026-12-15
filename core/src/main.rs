@@ -9,6 +9,7 @@ mod gpu;
 mod model;
 mod platform;
 mod trash;
+mod usage;
 mod walk;
 
 use model::{level_for, Finding, Kind, Process, Scan, Status};

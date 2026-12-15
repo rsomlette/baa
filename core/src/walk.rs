@@ -20,6 +20,51 @@ pub fn size(path: &Path) -> u64 {
     fs::read_dir(path).map(|rd| rd.flatten().map(|e| size(&e.path())).sum()).unwrap_or(0)
 }
 
+/// Which filesystem `meta` lives on, where the system says (Unix). Elsewhere nothing is compared.
+pub fn device(meta: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.dev()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
+}
+
+/// Bytes `path` takes on disk (whole blocks where the system says), not following links and, like
+/// `du -x`, never stepping onto another filesystem: a network share mounted in a folder is not
+/// walked (it would be slow, and it is not this disk).
+pub fn used(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else { return 0 };
+    used_on(path, &meta, device(&meta))
+}
+
+pub fn used_on(path: &Path, meta: &fs::Metadata, dev: u64) -> u64 {
+    if is_link(meta) || device(meta) != dev {
+        return 0;
+    }
+    let own = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            meta.blocks() * 512
+        }
+        #[cfg(not(unix))]
+        {
+            meta.len()
+        }
+    };
+    if !meta.is_dir() {
+        return own;
+    }
+    own + fs::read_dir(path)
+        .map(|rd| rd.flatten().map(|e| fs::symlink_metadata(e.path()).map(|m| used_on(&e.path(), &m, dev)).unwrap_or(0)).sum::<u64>())
+        .unwrap_or(0)
+}
+
 /// Folders called `name` at most `max_depth` levels under `root`. Hidden folders and `skip` are not
 /// entered, and a match is not searched further (a node_modules inside node_modules is one hit).
 pub fn named_dirs(root: &Path, name: &str, max_depth: usize, skip: &[&str]) -> Vec<PathBuf> {

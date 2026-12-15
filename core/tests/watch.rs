@@ -229,3 +229,34 @@ fn quit_ends_the_process() {
     }
     panic!("watch did not quit");
 }
+
+#[test]
+fn usage_lists_the_biggest_things_opens_a_folder_and_goes_back_but_never_leaves_home() {
+    let h = home("usage");
+    std::fs::create_dir_all(h.join("proj/data")).unwrap();
+    std::fs::write(h.join("proj/data/big"), vec![1u8; 300_000]).unwrap();
+    std::fs::write(h.join("note"), vec![1u8; 20_000]).unwrap();
+    let mut w = Watch::start(&h);
+    let s = w.wait("state", |_| true);
+    assert!(s["usage"]["view"].is_null(), "nothing is measured until asked");
+    w.send("usage");
+    let s = w.wait("state", |s| !s["usage"]["view"].is_null());
+    let v = &s["usage"]["view"];
+    assert_eq!(v["home"], true);
+    let names: Vec<&str> = v["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(names[0], "proj");
+    assert_eq!(s["usage"]["can_up"], false);
+    // Open the biggest folder (row 0), then go back up.
+    w.send("usage-in 0");
+    let s = w.wait("state", |s| s["usage"]["view"]["name"] == "proj");
+    assert_eq!(s["usage"]["can_up"], true);
+    w.send("usage-up");
+    w.wait("state", |s| s["usage"]["view"]["home"] == true && s["usage"]["scanning"] == false);
+    // Junk rows, a file row and "up" at home change nothing.
+    for bad in ["usage-in 99", "usage-in -1", "usage-in ../..", "usage-up"] {
+        w.send(bad);
+    }
+    let s = w.wait("state", |_| true);
+    assert_eq!(s["usage"]["view"]["home"], true);
+    let _ = std::fs::remove_dir_all(&h);
+}

@@ -5,7 +5,7 @@
 //! Output, one JSON object per line: `state` (the whole picture, after every change), `notice`
 //! (something to notify), `toast` (a short confirmation), `sheared` (a free just worked).
 //! Input, one command per line: `free <id>`, `free-all`, `clean <id>`, `disk-scan`,
-//! `space`, `ask`, `set warn|crit <n>`, `set trend|muted|bar-icon on|off`, `set bar ram:both,disk:bar,gpu:percent`, `bar-ask <what you want, in words>`, `tick`, `test`, `quit`.
+//! `usage`, `usage-in <row>`, `usage-up`, `space`, `ask`, `set warn|crit <n>`, `set trend|muted|bar-icon on|off`, `set bar ram:both,disk:bar,gpu:percent`, `bar-ask <what you want, in words>`, `tick`, `test`, `quit`.
 use crate::apply::apply_many;
 use crate::ask;
 use crate::brain::{self, Health, Notice, Policy, Settings};
@@ -99,6 +99,7 @@ enum Msg {
     SpaceDone(Vec<Space>),
     AskDone(Result<Vec<Verdict>, String>),
     BarDone(Result<String, String>),
+    UsageDone(crate::usage::Listing),
 }
 
 struct Brain<P: Platform + Copy + Send + Sync + 'static> {
@@ -130,6 +131,10 @@ struct Brain<P: Platform + Copy + Send + Sync + 'static> {
     /// that started before the clean finishes afterwards.
     cleaned: Vec<(String, f64)>,
     space: Option<Vec<Space>>,
+    /// The "what is using the disk" view: the folder last measured, and whether a measure is running.
+    usage: Option<crate::usage::Listing>,
+    usage_busy: bool,
+    usage_at: Option<f64>,
     verdicts: Option<Vec<Verdict>>,
     measuring: bool,
     asking: bool,
@@ -245,6 +250,25 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
         });
     }
 
+    fn usage_json(&self) -> Value {
+        let view = self.usage.as_ref().map(|l| crate::usage::json(l, &self.home, self.disk_total, self.disk_free));
+        json!({"scanning": self.usage_busy, "at": self.usage_at, "view": view,
+               "can_up": self.usage.as_ref().map(|l| crate::usage::parent(&self.home, &l.path).is_some()).unwrap_or(false)})
+    }
+
+    /// Measure `path` (a folder under the home folder) at idle priority, in the background.
+    fn start_usage(&mut self, path: PathBuf) {
+        if self.usage_busy {
+            return;
+        }
+        self.usage_busy = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            lower_priority();
+            let _ = tx.send(Msg::UsageDone(crate::usage::measure(&path)));
+        });
+    }
+
     fn sheared(&mut self, bytes: f64) -> io::Result<()> {
         let day = today();
         if self.saved.freed_day != day {
@@ -314,7 +338,7 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
             "apps": apps, "groups": self.groups(),
             "findings": self.scan.findings.iter().map(Self::finding_json).collect::<Vec<_>>(),
             "freeable_bytes": self.scan.freeable_bytes, "disk": disk, "gpus": self.gpus_json(),
-            "space": self.space, "verdicts": self.verdicts,
+            "space": self.space, "usage": self.usage_json(), "verdicts": self.verdicts,
             "ai": {"cli": ask::cli(&self.home).map(|c| c.name), "error": self.ai_error, "asking": self.asking, "measuring": self.measuring},
             "busy": busy,
             "score": {"today": if self.saved.freed_day == today() { self.saved.freed_today } else { 0.0 }, "all": self.saved.freed_all},
@@ -339,6 +363,25 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
             ("disk-scan", _) => {
                 // Only ever on request: the Rescan button, or the first scan.
                 self.start_disk_scan();
+                self.state()?
+            }
+            ("usage", _) => {
+                let home = self.home.clone();
+                self.start_usage(home);
+                self.state()?
+            }
+            ("usage-in", Some(n)) => {
+                let target = n.parse::<usize>().ok().and_then(|n| self.usage.as_ref().and_then(|l| crate::usage::child(l, n)));
+                if let Some(p) = target {
+                    self.start_usage(p);
+                }
+                self.state()?
+            }
+            ("usage-up", _) => {
+                let target = self.usage.as_ref().and_then(|l| crate::usage::parent(&self.home, &l.path));
+                if let Some(p) = target {
+                    self.start_usage(p);
+                }
                 self.state()?
             }
             ("space", _) => {
@@ -529,6 +572,12 @@ impl<P: Platform + Copy + Send + Sync + 'static> Brain<P> {
                 self.disk = Some(scan);
                 self.state()?;
             }
+            Msg::UsageDone(listing) => {
+                self.usage_busy = false;
+                self.usage_at = Some(now_secs());
+                self.usage = Some(listing);
+                self.state()?;
+            }
             Msg::SpaceDone(space) => {
                 self.measuring = false;
                 let any = !space.is_empty();
@@ -575,7 +624,7 @@ pub fn run<P: Platform + Copy + Send + Sync + 'static>(platform: P, home: PathBu
         platform, home, tx: tx.clone(), engine: Engine::new(), policy, saved, history: vec![], spark: vec![], gpu_spark: HashMap::new(),
         scan: Scan { apps: vec![], findings: vec![], freeable_bytes: 0.0 }, per_min: 0.0, minutes_to_red: None, memory: None,
         disk_free: 0.0, disk_total: 0.0, gpus: Vec::new(), disk: None, disk_scanning: false, scan_started: 0.0, scanned_at: None, scan_secs: None, cached: false, cleaned: Vec::new(),
-        space: None, verdicts: None, measuring: false, asking: false, ai_error: None, busy: HashSet::new(), out: io::stdout(),
+        space: None, usage: None, usage_busy: false, usage_at: None, verdicts: None, measuring: false, asking: false, ai_error: None, busy: HashSet::new(), out: io::stdout(),
     };
     if let Some((at, scan)) = load_scan_cache(&brain.home) {
         brain.scanned_at = Some(at);

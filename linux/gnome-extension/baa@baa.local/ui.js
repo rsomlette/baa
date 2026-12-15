@@ -10,6 +10,7 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 const COLORS = {ok: [0.18, 0.8, 0.44], falling: [0.95, 0.61, 0.07], tight: [0.9, 0.72, 0], critical: [0.91, 0.3, 0.24]};
+const USAGE_COLORS = ['#3584e4', '#2ec27e', '#f5c211', '#e66100', '#9141ac', '#1a9fb5'];
 const hex = c => '#' + c.map(v => Math.round(v * 255).toString(16).padStart(2, '0')).join('');
 const size = b => b >= 1073741824 ? `${(b / 1073741824).toFixed(1)} GB` : `${Math.floor(b / 1048576)} MB`;
 const ago = secs => secs < 90 ? 'just now' : secs < 5400 ? `${Math.round(secs / 60)} min ago` : secs < 172800 ? `${Math.round(secs / 3600)} h ago` : `${Math.round(secs / 86400)} days ago`;
@@ -440,6 +441,81 @@ export default class BaaExtension extends Extension {
         return bar;
     }
 
+    // What is using the disk: a stacked bar that works closed, and a ranked list that opens
+    // folders one level at a time. Nothing is measured until the user asks.
+    _usageSection(st, d) {
+        const u = st.usage, v = u.view;
+        const open = !!this._usageOpen;
+        const head = new St.Button({can_focus: true, x_expand: true, style: 'margin-top: 12px;'});
+        const hrow = new St.BoxLayout();
+        hrow.add_child(this._text(`${open ? '▾' : '▸'} WHAT'S USING IT`, 'baa-section', {x_expand: true}));
+        if (v) hrow.add_child(this._text(`${v.home ? 'home folder' : '~/' + v.name} · ${size(v.total_bytes)}`, 'baa-section'));
+        head.set_child(hrow);
+        head.connect('clicked', () => { this._usageOpen = !open; this._render(); });
+        this._box.add_child(head);
+
+        // Segments: the biggest rows, the rest of the folder, and (at home) the rest of the disk and free space.
+        const segs = [];
+        if (v) {
+            v.entries.forEach((e, i) => segs.push({name: e.name, bytes: e.bytes, color: USAGE_COLORS[i]}));
+            if (v.other_bytes) segs.push({name: `${v.other_count} more`, bytes: v.other_bytes, color: '#7f8c8d'});
+            if (v.home && v.disk_total) {
+                const outside = Math.max(0, v.disk_total - v.disk_free - v.total_bytes);
+                if (outside) segs.push({name: 'outside home', bytes: outside, color: '#4a4f57'});
+                segs.push({name: 'free', bytes: v.disk_free, color: 'rgba(255,255,255,0.10)'});
+            }
+        }
+        const whole = segs.reduce((a, x) => a + x.bytes, 0);
+        if (v && whole) {
+            const bar = new St.BoxLayout({style: 'height: 12px; border-radius: 6px; margin-top: 6px; background-color: rgba(255,255,255,0.06);', x_expand: true, clip_to_allocation: true});
+            const parts = segs.map(x => {
+                const w = new St.Widget({style: `background-color: ${x.color};`});
+                bar.add_child(w);
+                return [w, x.bytes / whole];
+            });
+            bar.connect('notify::allocation', () => { for (const [w, f] of parts) w.set_size(Math.max(f > 0 ? 2 : 0, Math.round(bar.width * f)), 12); });
+            this._box.add_child(bar);
+        }
+        if (!open) return;
+
+        if (!v) {
+            const box = new St.BoxLayout({vertical: true, x_align: Clutter.ActorAlign.CENTER, style: 'margin-top: 8px;'});
+            box.add_child(this._text(u.scanning ? '📊 measuring your home folder…' : 'which folders take the most room?', 'baa-title', {x_align: Clutter.ActorAlign.CENTER, style: 'font-weight: normal; font-size: 12px;'}));
+            if (!u.scanning) {
+                const go = new St.Button({label: '📊 Measure', style_class: 'baa-small-btn', can_focus: true, x_align: Clutter.ActorAlign.CENTER, style: 'margin-top: 8px;'});
+                go.connect('clicked', () => this._send('usage'));
+                box.add_child(go);
+                box.add_child(this._text('runs only when you ask, at low priority', 'baa-tiny', {x_align: Clutter.ActorAlign.CENTER}));
+            }
+            this._box.add_child(box);
+            return;
+        }
+        const nav = new St.BoxLayout({style: 'margin-top: 6px; spacing: 8px;'});
+        if (u.can_up) {
+            const up = new St.Button({label: '← up', style_class: 'baa-tiny', can_focus: true, reactive: !u.scanning});
+            up.connect('clicked', () => this._send('usage-up'));
+            nav.add_child(up);
+        }
+        nav.add_child(this._text(u.scanning ? '↻ measuring…' : `measured ${ago(Math.max(0, Date.now() / 1000 - u.at))}`, 'baa-tiny', {x_expand: true}));
+        if (!u.scanning) {
+            const again = new St.Button({label: '↻ Again', style_class: 'baa-tiny', can_focus: true});
+            again.connect('clicked', () => this._send(v.home ? 'usage' : 'usage-up'));
+            if (v.home) nav.add_child(again);
+        }
+        this._box.add_child(nav);
+        v.entries.forEach((e, i) => {
+            const row = new St.BoxLayout({style: 'spacing: 8px;'});
+            row.add_child(new St.Widget({style: `width: 8px; height: 8px; border-radius: 2px; background-color: ${USAGE_COLORS[i]};`, y_align: Clutter.ActorAlign.CENTER}));
+            row.add_child(this._text(e.name + (e.dir ? ' ›' : ''), 'baa-title', {style: 'font-weight: normal; font-size: 12px;', x_expand: true}));
+            row.add_child(this._text(size(e.bytes), 'baa-dim'));
+            const b = new St.Button({can_focus: true, x_expand: true, reactive: e.dir && !u.scanning, style: 'margin-top: 3px;'});
+            b.set_child(row);
+            b.connect('clicked', () => this._send(`usage-in ${i}`));
+            this._box.add_child(b);
+        });
+        if (v.other_count) this._box.add_child(this._text(`+${v.other_count} smaller · ${size(v.other_bytes)}`, 'baa-tiny', {style: 'margin-top: 3px;'}));
+    }
+
     _renderDisk(st) {
         const d = st.disk;
         const head = new St.BoxLayout({y_align: Clutter.ActorAlign.END});
@@ -451,6 +527,7 @@ export default class BaaExtension extends Extension {
 
         const busy = new Set(st.busy);
         const junk = d.junk.filter(j => !j.review), review = d.junk.filter(j => j.review);
+        this._usageSection(st, d);
         this._scanStatus(d);
         if (!d.scanned) {
             // Nothing to show yet: say what is happening instead of an empty tab.
