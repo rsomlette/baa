@@ -34,13 +34,27 @@ fn send(line: String, core: tauri::State<Core>) {
     }
 }
 
+#[tauri::command]
+fn quit(app: AppHandle) {
+    app.exit(0);
+}
+
+/// Size the popup to what it shows. Only on macOS, where it hangs below the menu bar; on Windows it
+/// sits above the taskbar, and changing its height would detach it.
+#[tauri::command]
+fn fit(height: f64, window: WebviewWindow) {
+    if cfg!(target_os = "macos") {
+        let _ = window.set_size(tauri::LogicalSize::new(392.0, height.clamp(120.0, 640.0)));
+    }
+}
+
 /// `BAA_CORE`, then next to this program, then on PATH.
 fn core_path() -> PathBuf {
     if let Some(p) = std::env::var_os("BAA_CORE") {
         return p.into();
     }
     if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf())) {
-        let next_to_us = dir.join("baa-core.exe");
+        let next_to_us = dir.join(format!("baa-core{}", std::env::consts::EXE_SUFFIX));
         if next_to_us.is_file() {
             return next_to_us;
         }
@@ -53,6 +67,14 @@ fn spawn_core() -> std::io::Result<std::process::Child> {
     cmd.args(["watch", "--interval", "10"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000); // CREATE_NO_WINDOW
+    // An app opened from Finder gets a bare PATH, which hides docker, git from Homebrew and claude
+    // from the core.
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let path = std::env::var("PATH").unwrap_or_default();
+        cmd.env("PATH", format!("{path}:/opt/homebrew/bin:/usr/local/bin:{home}/.local/bin:{home}/.cargo/bin"));
+    }
     cmd.spawn()
 }
 
@@ -64,11 +86,16 @@ fn level_color(free_pct: f64, warn: f64, crit: f64) -> [u8; 4] {
     if free_pct <= crit { [231, 76, 60, 255] } else if free_pct <= warn { [230, 184, 0, 255] } else { [53, 132, 228, 255] }
 }
 
-/// (what, fraction used, percent free) for each resource the layout shows and the machine has.
-fn meters(state: &Value) -> Vec<(String, f64, f64)> {
+/// (what, fraction used, percent free, show) for each resource the layout lists and the machine has.
+/// `show` is the user's choice: both, bar, percent or off.
+fn meters(state: &Value) -> Vec<(String, f64, f64, String)> {
     let mut out = Vec::new();
     for slot in state["settings"]["bar"].as_array().into_iter().flatten() {
         let what = slot["what"].as_str().unwrap_or("");
+        let show = slot["show"].as_str().unwrap_or("both");
+        if show == "off" {
+            continue;
+        }
         let free = match what {
             "ram" => state["free_pct"].as_f64(),
             "disk" => {
@@ -79,17 +106,23 @@ fn meters(state: &Value) -> Vec<(String, f64, f64)> {
             _ => None,
         };
         if let Some(f) = free {
-            out.push((what.to_string(), 1.0 - f / 100.0, f));
+            out.push((what.to_string(), 1.0 - f / 100.0, f, show.to_string()));
         }
     }
     out
 }
 
-fn draw_icon(state: &Value) -> Vec<u8> {
+/// Which meters get a bar. On macOS the numbers go beside the icon as text, so a "number only"
+/// resource has no bar; elsewhere there is no text, so every shown resource keeps its bar.
+fn wants_bar(show: &str) -> bool {
+    if cfg!(target_os = "macos") { show == "both" || show == "bar" } else { true }
+}
+
+fn draw_icon(state: &Value) -> Option<Vec<u8>> {
     let mut px = vec![0u8; SIZE * SIZE * 4];
-    let bars = meters(state);
+    let bars: Vec<_> = meters(state).into_iter().filter(|m| wants_bar(&m.3)).collect();
     if bars.is_empty() {
-        return px;
+        return if cfg!(target_os = "macos") { None } else { Some(px) };
     }
     let (warn, crit) = (state["settings"]["warn"].as_f64().unwrap_or(15.0), state["settings"]["crit"].as_f64().unwrap_or(8.0));
     let n = bars.len();
@@ -97,7 +130,7 @@ fn draw_icon(state: &Value) -> Vec<u8> {
     let width = (SIZE - gap * (n + 1)) / n;
     let top = 2;
     let height = SIZE - 2 * top;
-    for (i, (_, used, free)) in bars.iter().enumerate() {
+    for (i, (_, used, free, _)) in bars.iter().enumerate() {
         let x0 = gap + i * (width + gap);
         let fill = ((height as f64) * used.clamp(0.0, 1.0)).round().max(2.0) as usize;
         let color = level_color(*free, warn, crit);
@@ -109,14 +142,26 @@ fn draw_icon(state: &Value) -> Vec<u8> {
             }
         }
     }
-    px
+    Some(px)
+}
+
+/// The text beside the icon (macOS only): the percent free of each resource set to show a number.
+fn title(state: &Value) -> Option<String> {
+    let shown = meters(state);
+    // A bare number does not say what it is, so when any resource is number-only, every number
+    // gets a little picture.
+    let pictures = shown.iter().any(|m| m.3 == "percent");
+    let emoji = |what: &str| match what { "ram" => "🐑", "disk" => "💾", _ => "🎮" };
+    let text: Vec<String> = shown.iter().filter(|m| m.3 == "both" || m.3 == "percent")
+        .map(|m| if pictures { format!("{}{:.0}%", emoji(&m.0), m.2) } else { format!("{:.0}%", m.2) }).collect();
+    (cfg!(target_os = "macos") && !text.is_empty()).then(|| text.join(" "))
 }
 
 fn tooltip(state: &Value) -> String {
     let names = [("ram", "RAM"), ("disk", "Disk"), ("gpu", "GPU")];
     meters(state)
         .iter()
-        .map(|(what, _, free)| format!("{} {:.0}% free", names.iter().find(|n| n.0 == what).map(|n| n.1).unwrap_or("?"), free))
+        .map(|(what, _, free, _)| format!("{} {:.0}% free", names.iter().find(|n| n.0 == what).map(|n| n.1).unwrap_or("?"), free))
         .collect::<Vec<_>>()
         .join(" · ")
 }
@@ -153,9 +198,9 @@ fn handle_line(app: &AppHandle, tray: &TrayIcon, line: &str) {
     let Ok(msg) = serde_json::from_str::<Value>(line) else { return };
     match msg["type"].as_str() {
         Some("state") => {
-            if let Ok(icon) = Ok::<_, ()>(Image::new_owned(draw_icon(&msg), SIZE as u32, SIZE as u32)) {
-                let _ = tray.set_icon(Some(icon));
-            }
+            let _ = tray.set_icon(draw_icon(&msg).map(|px| Image::new_owned(px, SIZE as u32, SIZE as u32)));
+            #[cfg(target_os = "macos")]
+            let _ = tray.set_title(title(&msg));
             let _ = tray.set_tooltip(Some(tooltip(&msg)));
         }
         Some("notice") => notify(app, &msg),
@@ -168,8 +213,12 @@ fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .manage(Core(Mutex::new(None)))
-        .invoke_handler(tauri::generate_handler![send])
+        .invoke_handler(tauri::generate_handler![send, quit, fit])
         .setup(|app| {
+            // A menu bar app: no Dock icon, no app menu.
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
             let open = MenuItem::with_id(app, "open", "Open Baa", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit Baa", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;

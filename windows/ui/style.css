@@ -18,7 +18,8 @@ html, body { margin: 0; background: #2b2b30; color: #f2f2f2; font: 13px "Segoe U
 .btn.shear { background: #3584e4; color: #fff; font-size: 13px; padding: 6px 14px; min-width: 0; border-radius: 8px; }
 .link { background: none; border: 0; color: rgba(255,255,255,.6); font: inherit; font-size: 11px; cursor: pointer; padding: 0; }
 .link:hover { color: #fff; }
-.appname { width: 128px; } .appname .t { font-size: 12px; } .size { width: 60px; text-align: right; color: rgba(255,255,255,.6); font-size: 11px; }
+.appname { width: 128px; flex: none; min-width: 0; } .appname .t { font-size: 12px; }
+.t { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; } .size { width: 60px; text-align: right; color: rgba(255,255,255,.6); font-size: 11px; }
 .junk { display: flex; gap: 10px; align-items: center; margin-top: 8px; } .junk .ic { font-size: 20px; width: 26px; text-align: center; }
 .warn { color: #f39c12; } .ok { color: #2ecc71; }
 .toast { color: #2ecc71; font-size: 11px; margin-top: 8px; }
@@ -26,3 +27,13 @@ html, body { margin: 0; background: #2b2b30; color: #f2f2f2; font: 13px "Segoe U
 input[type=text] { width: 100%; background: rgba(255,255,255,.1); border: 0; border-radius: 6px; padding: 6px 8px; color: inherit; font: inherit; margin-top: 4px; }
 svg.sheep { width: 86px; height: 68px; }
 canvas { width: 100%; height: 30px; display: block; margin-top: 8px; }
+
+.tabrow { position: relative; margin-bottom: 10px; } .tabrow .tabs { margin: 0 auto; }
+.gear { position: absolute; right: 0; top: 50%; transform: translateY(-50%); background: rgba(255,255,255,.12); color: #fff; border: 0; border-radius: 7px; padding: 4px 9px; font: inherit; font-size: 11px; font-weight: 600; cursor: pointer; }
+.gear:hover { background: rgba(255,255,255,.22); }
+.preview { margin-top: 10px; background: rgba(255,255,255,.06); border-radius: 10px; padding: 10px 12px; }
+.pbox { margin-top: 6px; display: flex; gap: 14px; align-items: center; min-height: 22px; font-size: 14px; font-weight: 600; }
+.pitem { display: flex; align-items: center; gap: 5px; } .pbar { width: 8px; height: 18px; background: rgba(255,255,255,.18); border-radius: 2px; display: flex; align-items: flex-end; overflow: hidden; } .pbar i { display: block; width: 100%; background: #3584e4; }
+.setrow { margin-top: 10px; background: rgba(255,255,255,.05); border-radius: 10px; padding: 8px 10px; }
+.btn.mini { min-width: 0; padding: 2px 8px; }
+.seg { display: flex; gap: 4px; margin-top: 8px; } .seg button { flex: 1; border: 0; border-radius: 6px; padding: 5px 0; background: rgba(255,255,255,.1); color: inherit; font: inherit; font-size: 11px; cursor: pointer; } .seg button:hover { background: rgba(255,255,255,.2); } .seg button.on { background: #3584e4; color: #fff; font-weight: 700; }

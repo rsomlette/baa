@@ -34,6 +34,15 @@ function drawSpark(canvas, free, color, minutesToRed) {
   if (ahead) { cx.strokeStyle = '#e84d3d'; cx.setLineDash([3, 3]); cx.beginPath(); cx.moveTo(x(span - 1), y(used[used.length - 1])); cx.lineTo(w, y(85)); cx.stroke(); }
 }
 
+// The leftovers one by one, so one can be freed without shearing everything.
+function findingRows(st) {
+  const busy = new Set(st.busy), groups = new Map();
+  for (const f of st.findings) groups.set(f.culprit, [...(groups.get(f.culprit) ?? []), f]);
+  return [...groups].map(([culprit, items]) => `<div class="section"><span>${esc(culprit)} · ${size(items.reduce((a, f) => a + f.bytes, 0))}</span></div>` +
+    items.map(f => `<div class="junk"><div class="ic">${esc(f.emoji)}</div><div class="grow"><div class="t" style="font-size:12px" title="${esc(f.title)}">${esc(f.title)}</div>
+      <div class="dim">${esc(f.detail)}</div></div><button class="btn" data-cmd="free ${esc(f.id)}" ${busy.has(f.id) ? 'disabled' : ''}>${busy.has(f.id) ? 'Freeing…' : esc(f.free_label)}</button></div>`).join('')).join('');
+}
+
 function memory(st) {
   const h = st.health, color = COLORS[h.id] ?? COLORS.ok, swap = (st.memory?.swap_used_bytes ?? 0) / GB;
   let html = `<div class="row" style="gap:14px">${sheep(woolFor(st.free_pct))}<div class="grow"><div><span class="big">${st.free_pct}</span><span class="dim"> % RAM free</span></div>
@@ -43,9 +52,10 @@ function memory(st) {
     const busy = st.busy.length > 0;
     html += `<div class="card"><div class="grow"><div class="big" style="font-size:22px">${size(st.freeable_bytes)}</div><div class="dim">of wool to shear · ${st.findings.length} leftover${st.findings.length === 1 ? '' : 's'}</div></div>
       <button class="btn shear" data-cmd="free-all" ${busy ? 'disabled' : ''}>${busy ? 'Shearing…' : '✂️ Shear'}</button></div>`;
+    html += findingRows(st);
   }
   const apps = st.apps.slice(0, 5), top = apps[0]?.bytes ?? 1;
-  html += `<div class="section">USING THE MOST</div>` + apps.map(a => `<div class="row" style="margin-top:4px"><div class="appname"><div class="t">${esc(a.name)}</div>${a.what ? `<div class="tiny">${esc(a.what)}</div>` : ''}</div>${bar(a.bytes / top, color)}<div class="size">${size(a.bytes)}</div></div>`).join('');
+  html += `<div class="section">USING THE MOST</div>` + apps.map(a => `<div class="row" style="margin-top:4px"><div class="appname"><div class="t" title="${esc(a.name)}">${esc(a.name)}</div>${a.what ? `<div class="tiny">${esc(a.what)}</div>` : ''}</div>${bar(a.bytes / top, color)}<div class="size">${size(a.bytes)}</div></div>`).join('');
   return html;
 }
 
@@ -93,21 +103,34 @@ function disk(st) {
   return html;
 }
 
-const NAMES = {ram: 'Memory', disk: 'Disk', gpu: 'GPU'}, MODES = ['both', 'bar', 'percent', 'off'];
-const MODE_NAMES = {both: 'Bar + number', bar: 'Bar only', percent: 'Number only', off: 'Hidden'};
+const NAMES = {ram: 'Memory', disk: 'Disk', gpu: 'GPU'};
+const MODES = [['both', 'Bar + %'], ['bar', 'Bar'], ['percent', '%'], ['off', 'Hide']];
+const EMOJI = {ram: '🐑', disk: '💾', gpu: '🎮'};
+function preview(st, rows) {
+  const pictures = rows.some(r => r.show === 'percent');
+  const parts = rows.filter(r => r.show !== 'off').map(r => {
+    const free = r.what === 'ram' ? st.free_pct : r.what === 'disk' ? (st.disk.total_bytes ? 100 * st.disk.free_bytes / st.disk.total_bytes : null) : (st.gpus?.[0]?.total_bytes ? 100 * st.gpus[0].free_bytes / st.gpus[0].total_bytes : null);
+    if (free == null) return '';
+    const used = Math.max(.04, 1 - free / 100), bar = r.show === 'both' || r.show === 'bar' ? `<span class="pbar"><i style="height:${Math.round(used * 100)}%"></i></span>` : '';
+    const num = r.show === 'both' || r.show === 'percent' ? `<span>${pictures ? EMOJI[r.what] + ' ' : ''}${Math.round(free)}%</span>` : '';
+    return `<span class="pitem" title="${NAMES[r.what]}">${bar}${num}</span>`;
+  }).join('');
+  return `<div class="preview"><div class="tiny">YOUR MENU BAR NOW</div><div class="pbox">${parts || '<span class="dim">nothing</span>'}</div></div>`;
+}
 function settings(st) {
   const rows = st.settings.bar.map(x => ({...x}));
   for (const w of ['ram', 'disk', 'gpu']) if (!rows.some(r => r.what === w)) rows.push({what: w, show: 'off'});
   settingsDraft = rows;
-  return `<div class="row"><button class="link" data-tab="memory">← Back</button><div class="title grow center">Tray icon</div></div>
-    <div class="dim" style="margin-top:6px">Pick what the tray icon shows, and in what order. Each resource is a little bar.</div>
-    ${rows.map((r, i) => `<div class="row" style="margin-top:8px"><div class="grow">${NAMES[r.what]}${r.what === 'gpu' && !st.gpus?.length ? ' <span class="dim">(none found)</span>' : ''}</div>
-      <button class="btn" style="min-width:0;padding:3px 8px" data-move="${i},-1" ${i === 0 ? 'disabled' : ''}>▲</button>
-      <button class="btn" style="min-width:0;padding:3px 8px" data-move="${i},1" ${i === rows.length - 1 ? 'disabled' : ''}>▼</button>
-      <button class="btn" data-mode="${i}">${MODE_NAMES[r.show]}</button></div>`).join('')}
-    <div class="dim" style="margin-top:14px">Or describe it, and your own Claude sets it up (only this sentence is sent):</div>
-    <input type="text" id="ask" placeholder="e.g. just memory and disk">
-    <div class="tiny" style="margin-top:12px">Memory, disk and GPU turn amber and red at the same lines. Hidden items keep their warnings.</div>`;
+  return `<div class="row"><button class="link" data-tab="memory">← Back</button><div class="title grow center">Customize menu bar</div><span style="width:40px"></span></div>
+    ${preview(st, rows)}
+    <div class="section"><span>WHAT TO SHOW, TOP TO BOTTOM = LEFT TO RIGHT</span></div>
+    ${rows.map((r, i) => `<div class="setrow"><div class="row"><div class="grow title">${NAMES[r.what]}${r.what === 'gpu' && !st.gpus?.length ? ' <span class="dim">(none on this Mac)</span>' : ''}</div>
+      <button class="btn mini" data-move="${i},-1" ${i === 0 ? 'disabled' : ''} title="Move left">▲</button>
+      <button class="btn mini" data-move="${i},1" ${i === rows.length - 1 ? 'disabled' : ''} title="Move right">▼</button></div>
+      <div class="seg">${MODES.map(([m, label]) => `<button class="${r.show === m ? 'on' : ''}" data-mode="${i},${m}">${label}</button>`).join('')}</div></div>`).join('')}
+    <div class="dim" style="margin-top:14px">Or say what you want and your own Claude sets it up (only this sentence is sent):</div>
+    <input type="text" id="ask" placeholder="e.g. just memory and disk, numbers only">
+    <div class="tiny" style="margin-top:10px">When anything is set to just a number, the numbers get an emoji (🐑 memory, 💾 disk, 🎮 GPU) so you can tell them apart. Bars and numbers turn amber and red at the same lines. A hidden item still warns you.</div>`;
 }
 
 function applyBar(rows) {
@@ -125,14 +148,15 @@ function render() {
   let html = '';
   if (tab === 'settings') html = settings(st);
   else {
-    html = `<div class="tabs">${tabs.map(([id, t]) => `<button class="tab${tab === id ? ' on' : ''}" data-tab="${id}">${t}</button>`).join('')}</div>`;
+    html = `<div class="tabrow"><div class="tabs">${tabs.map(([id, t]) => `<button class="tab${tab === id ? ' on' : ''}" data-tab="${id}">${t}</button>`).join('')}</div><button class="gear" data-tab="settings" title="Customize the menu bar icon">⚙︎ Menu bar</button></div>`;
     html += tab === 'disk' ? disk(st) : tab === 'gpu' ? gpuTab(st) : memory(st);
   }
   if (toast) html += `<div class="toast">✓ ${esc(toast)}</div>`;
   const sc = st.score;
-  html += `<div class="foot"><span class="dim grow">${sc.all > 0 ? `🐑 baa'd ${size(sc.today)} today · ${size(sc.all)} all time` : "🐑 nothing baa'd yet"}</span>${tab === 'settings' ? '' : '<button class="link" data-tab="settings">⚙ Tray icon</button>'}</div>`;
+  html += `<div class="foot"><span class="dim grow">${sc.all > 0 ? `🐑 baa'd ${size(sc.today)} today · ${size(sc.all)} all time` : "🐑 nothing baa'd yet"}</span><button class="link" data-cmd="set muted ${st.settings.muted ? 'off' : 'on'}" title="${st.settings.muted ? 'Unmute' : 'Mute'}">${st.settings.muted ? '🔇' : '🔊'}</button>${tab === 'settings' ? '' : '<button class="link" data-tab="settings">⚙ Customize menu bar</button>'}<button class="link" data-quit>Quit</button></div>`;
   app.innerHTML = html;
   app.scrollTop = scroll;
+  window.__TAURI__?.core.invoke('fit', {height: app.offsetHeight});
   if (typed) { const el = document.getElementById('ask'); if (el) el.value = typed; }
   const spark = document.getElementById('spark'); if (spark) drawSpark(spark, st.spark, COLORS[st.health.id] ?? COLORS.ok, st.minutes_to_red);
   document.querySelectorAll('[data-gpu-spark]').forEach(c => {
@@ -142,12 +166,13 @@ function render() {
 }
 
 document.addEventListener('click', e => {
-  const el = e.target.closest('[data-cmd],[data-tab],[data-move],[data-mode]');
+  const el = e.target.closest('[data-cmd],[data-tab],[data-move],[data-mode],[data-quit]');
   if (!el) return;
-  if (el.dataset.cmd) send(el.dataset.cmd);
+  if ('quit' in el.dataset) window.__TAURI__?.core.invoke('quit');
+  else if (el.dataset.cmd) send(el.dataset.cmd);
   else if (el.dataset.tab) { tab = el.dataset.tab; render(); }
   else if (el.dataset.move) { const [i, d] = el.dataset.move.split(',').map(Number); const r = settingsDraft; [r[i + d], r[i]] = [r[i], r[i + d]]; applyBar(r); }
-  else if (el.dataset.mode) { const r = settingsDraft[Number(el.dataset.mode)]; r.show = MODES[(MODES.indexOf(r.show) + 1) % MODES.length]; applyBar(settingsDraft); }
+  else if (el.dataset.mode) { const [i, m] = el.dataset.mode.split(','); settingsDraft[Number(i)].show = m; applyBar(settingsDraft); }
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Enter' && e.target.id === 'ask' && e.target.value.trim()) { send(`bar-ask ${e.target.value.trim()}`); e.target.value = ''; }
