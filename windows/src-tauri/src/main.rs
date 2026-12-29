@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, WebviewWindow, WindowEvent};
+use tauri::{AppHandle, Emitter, LogicalPosition, Manager, PhysicalPosition, RunEvent, WebviewWindow, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 
 struct Core(Mutex<Option<ChildStdin>>);
@@ -168,6 +168,50 @@ fn tooltip(state: &Value) -> String {
 
 // ---- the popup ----------------------------------------------------------------------------------
 
+/// A screen or a window as (x, y, width, height), origin at the top left.
+type Rect = (f64, f64, f64, f64);
+
+/// Where the popup goes for a click at `point`: centred on it and kept inside the screen that was
+/// clicked. It opens above the click where there is room (a taskbar), and below it otherwise (a menu
+/// bar).
+fn popup_position(point: (f64, f64), (w, h): (f64, f64), screens: &[Rect]) -> Option<(f64, f64)> {
+    let (px, py) = point;
+    let &(sx, sy, sw, _) = screens.iter().find(|&&(x, y, sw, sh)| px >= x && px < x + sw && py >= y && py < y + sh)?;
+    let x = (px - w / 2.0).clamp(sx, (sx + sw - w).max(sx));
+    let above = py - h - 12.0;
+    Some((x, if above >= sy { above } else { py + 12.0 }))
+}
+
+/// Move the popup under the pointer, on whichever screen the pointer is.
+///
+/// On macOS everything is worked out in points. Tauri's "physical" positions there are points times
+/// a scale factor that differs from screen to screen (and the tray click's position uses yet another
+/// one), so with a Retina and a non-Retina screen they cannot be compared.
+fn place(win: &WebviewWindow, click: Option<PhysicalPosition<f64>>) {
+    let mac = cfg!(target_os = "macos");
+    let unit = |scale: f64| if mac { scale } else { 1.0 };
+    let point = match click {
+        Some(c) if !mac => Some((c.x, c.y)),
+        // The pointer's position is scaled by the primary screen's factor.
+        _ => match (win.cursor_position(), win.primary_monitor()) {
+            (Ok(c), Ok(Some(m))) => Some((c.x / unit(m.scale_factor()), c.y / unit(m.scale_factor()))),
+            _ => None,
+        },
+    };
+    let (Some(point), Ok(size), Ok(scale), Ok(monitors)) = (point, win.outer_size(), win.scale_factor(), win.available_monitors()) else { return };
+    let screens: Vec<Rect> = monitors
+        .iter()
+        .map(|m| {
+            let (p, s, u) = (m.position(), m.size(), unit(m.scale_factor()));
+            (p.x as f64 / u, p.y as f64 / u, s.width as f64 / u, s.height as f64 / u)
+        })
+        .collect();
+    let size = (size.width as f64 / unit(scale), size.height as f64 / unit(scale));
+    if let Some((x, y)) = popup_position(point, size, &screens) {
+        let _ = if mac { win.set_position(LogicalPosition::new(x, y)) } else { win.set_position(PhysicalPosition::new(x, y)) };
+    }
+}
+
 fn toggle(win: &WebviewWindow, click: PhysicalPosition<f64>) {
     if win.is_visible().unwrap_or(false) {
         let _ = win.hide();
@@ -176,15 +220,7 @@ fn toggle(win: &WebviewWindow, click: PhysicalPosition<f64>) {
     if now_ms().saturating_sub(HID_AT.load(Ordering::Relaxed)) < 400 {
         return; // that click is what just closed it
     }
-    if let (Ok(size), Ok(Some(monitor))) = (win.outer_size(), win.current_monitor().or_else(|_| win.primary_monitor())) {
-        let (mp, ms) = (monitor.position(), monitor.size());
-        let (w, h) = (size.width as f64, size.height as f64);
-        let x = (click.x - w / 2.0).clamp(mp.x as f64, (mp.x as f64 + ms.width as f64 - w).max(mp.x as f64));
-        // The taskbar is usually at the bottom: open above the click, or below when it is at the top.
-        let above = click.y - h - 12.0;
-        let y = if above >= mp.y as f64 { above } else { click.y + 12.0 };
-        let _ = win.set_position(PhysicalPosition::new(x, y));
-    }
+    place(win, Some(click));
     let _ = win.show();
     let _ = win.set_focus();
 }
@@ -231,6 +267,7 @@ fn main() {
                     "quit" => app.exit(0),
                     "open" => {
                         if let Some(w) = app.get_webview_window("main") {
+                            place(&w, None);
                             let _ = w.show();
                             let _ = w.set_focus();
                         }
@@ -247,6 +284,10 @@ fn main() {
                 .build(app)?;
 
             if let Some(w) = app.get_webview_window("main") {
+                // Open on the Space in front, not on the one the popup was last shown on.
+                #[cfg(target_os = "macos")]
+                let _ = w.set_visible_on_all_workspaces(true);
+
                 let hider = w.clone();
                 w.on_window_event(move |e| {
                     if let WindowEvent::Focused(false) = e {
@@ -285,4 +326,25 @@ fn main() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::popup_position;
+
+    /// A laptop screen as the primary one, a wide screen left of it and a 4K one above.
+    const SCREENS: [(f64, f64, f64, f64); 3] = [(0.0, 0.0, 1512.0, 982.0), (-3440.0, 0.0, 3440.0, 1440.0), (0.0, -2160.0, 3840.0, 2160.0)];
+
+    #[test]
+    fn stays_on_the_clicked_screen() {
+        let size = (392.0, 600.0);
+        assert_eq!(popup_position((1000.0, 12.0), size, &SCREENS), Some((804.0, 24.0)));
+        assert_eq!(popup_position((-100.0, 12.0), size, &SCREENS), Some((-392.0, 24.0)));
+        assert_eq!(popup_position((3800.0, -2148.0), size, &SCREENS), Some((3448.0, -2136.0)));
+    }
+
+    #[test]
+    fn opens_above_a_taskbar() {
+        assert_eq!(popup_position((1000.0, 970.0), (392.0, 600.0), &SCREENS), Some((804.0, 358.0)));
+    }
 }
